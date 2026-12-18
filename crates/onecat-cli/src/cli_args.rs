@@ -154,6 +154,9 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Disable the Same-GPU Mini-PD Prefill Lane (prefill every prompt on the main stream).
+        #[arg(long)]
+        no_prefill_lane: bool,
         #[arg(long)]
         no_strict: bool,
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
@@ -429,6 +432,9 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Disable the Same-GPU Mini-PD Prefill Lane (prefill every prompt on the main stream).
+        #[arg(long)]
+        no_prefill_lane: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
