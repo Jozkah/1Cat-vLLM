@@ -11,6 +11,7 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+mod preempt;
 pub(crate) mod prefix;
 mod spec_cost;
 mod tail_snapshot;

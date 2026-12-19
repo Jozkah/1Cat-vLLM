@@ -783,8 +783,7 @@ mod tests {
         assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
         assert!(!dirty.needs_drain(PrefillLaneTier::Full));
 
-        // DualDisjoint (main_restricted) needs NO sync before Restricted (48 SMs),
-        // but MUST drain before LaneOnly Full (80 SMs).
+        // DualDisjoint: no sync before Restricted (48 SMs), drain before Full (80 SMs).
         dirty.mark(false);
         assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
         assert!(dirty.needs_drain(PrefillLaneTier::Full));
