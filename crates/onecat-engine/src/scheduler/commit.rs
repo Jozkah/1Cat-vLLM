@@ -253,6 +253,7 @@ impl ContinuousScheduler {
             seeds,
             all_pure_greedy,
             released_gdn_slots: self.take_released_gdn_slots(),
+            tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
         })
@@ -411,6 +412,7 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                self.plan_tail_snapshot(&seq);
                 self.release_gdn_slot(seq.gdn_slot);
                 self.release_mtp_slot(seq.mtp_slot);
             } else {

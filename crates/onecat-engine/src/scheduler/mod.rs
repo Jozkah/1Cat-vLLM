@@ -13,6 +13,7 @@ mod pd_handoff;
 mod policy;
 pub(crate) mod prefix;
 mod spec_cost;
+mod tail_snapshot;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -153,6 +154,8 @@ pub struct ScheduledStep {
     pub save_gdn_copies: Vec<(i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating KV blocks for this step.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops to restore warm CPU-cached KV/GDN blocks before forward.
@@ -200,6 +203,8 @@ pub struct ScheduledMtpRound {
     pub all_pure_greedy: bool,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating MTP verify KV blocks.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
@@ -240,6 +245,9 @@ pub struct ContinuousScheduler {
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
     pub(super) free_gdn_slots: VecDeque<i32>,
     pub(super) pending_released_gdn_slots: Vec<i32>,
+    /// Window snapshots at the end of answers (`tail_snapshot.rs`).
+    pub(super) tail_snapshots: bool,
+    pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -313,6 +321,8 @@ impl ContinuousScheduler {
             hybrid_cache: None,
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
+            tail_snapshots: false,
+            pending_tail_saves: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,

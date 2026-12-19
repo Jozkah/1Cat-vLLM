@@ -689,6 +689,7 @@ mod tests {
             pending_gdn_saves: Vec::new(),
             pinned_restore_hashes: Vec::new(),
             released_gdn_slots: Vec::new(),
+            tail_saves: Vec::new(),
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
@@ -723,6 +724,7 @@ mod tests {
             has_stop_strings: false,
             old_gdn_slots: Vec::new(),
             released_gdn_slots: Vec::new(),
+            tail_saves: Vec::new(),
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
         })

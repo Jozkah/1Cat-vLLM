@@ -222,6 +222,13 @@ impl ModelRunner for MuseGlimmerRank {
         Ok(())
     }
 
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.save_prefix_tails_at(saves, stream)?;
+        }
+        Ok(())
+    }
+
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         if let Some(ref mut swa) = self.swa_ring {
             swa.release_slots(slots);
