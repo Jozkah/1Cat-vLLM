@@ -9,8 +9,7 @@ use crate::request::SamplingParams;
 
 use super::pd_handoff::{ForcedSingleTokenMask, take_pd_decode_engram_seed};
 use super::{
-    ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, pack_block_tables,
-    vision_prefix,
+    ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, pack_block_tables, vision_prefix,
 };
 
 impl ContinuousScheduler {
