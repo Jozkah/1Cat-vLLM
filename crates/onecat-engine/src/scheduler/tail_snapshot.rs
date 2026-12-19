@@ -6,6 +6,8 @@
 //! tail can still be copied after the fact (the ring keeps more than the window), so when a
 //! request finishes the last full block of what it wrote becomes a checkpoint: its KV blocks are
 //! committed and the tail is copied into a snapshot slot before the request's slot is released.
+//! For the same reason a prompt checkpoint does not end a prefill chunk: the chunks are those of a
+//! model without prefix state, and each checkpoint inside one is copied once the step has run.
 
 use onecat_kv::CheckpointTier;
 
@@ -30,6 +32,80 @@ impl ContinuousScheduler {
             let mut restored = saves.to_vec();
             restored.append(&mut self.pending_tail_saves);
             self.pending_tail_saves = restored;
+        }
+    }
+
+    /// Plans every uncached prompt checkpoint inside the chunk `(start, end]` of `running[seq_idx]`
+    /// without cutting the chunk there (the tail is copied after the step, from the ring), so the
+    /// prompt is read in the same chunks as without a prefix cache.
+    pub(super) fn plan_prompt_tail_saves(
+        &mut self,
+        seq_idx: usize,
+        start: usize,
+        end: usize,
+        pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
+        deferred: &mut Vec<(i32, i32, i32, u64)>,
+    ) {
+        let bs = self.kv_pool.block_size();
+        if bs == 0 || self.hybrid_cache.is_none() {
+            return;
+        }
+        let seq = &self.running[seq_idx];
+        let targets: Vec<(usize, CheckpointTier)> = seq
+            .checkpoint_targets
+            .iter()
+            .copied()
+            .filter(|&t| t > start && t <= end && t.is_multiple_of(bs))
+            .map(|t| {
+                let periodic = seq.periodic_checkpoints.binary_search(&t).is_ok();
+                let tier = if periodic {
+                    CheckpointTier::Periodic
+                } else {
+                    CheckpointTier::Endpoint
+                };
+                (t, tier)
+            })
+            .collect();
+        for (t, tier) in targets {
+            let seq = &self.running[seq_idx];
+            let (seq_id, src) = (seq.req.id, seq.gdn_slot);
+            let Some(hash) = super::vision_prefix::last_block_hash_for_prefix(
+                &seq.req.prompt_tokens[..t],
+                &seq.req.vision_images,
+                seq.req.lora_hash(),
+                bs,
+            ) else {
+                continue;
+            };
+            if pending_gdn_saves.iter().any(|&(_, _, _, h, _)| h == hash) {
+                continue;
+            }
+            let allocated = match self.hybrid_cache.as_mut() {
+                Some(hc) if hc.contains(hash) => {
+                    hc.touch(hash);
+                    continue;
+                }
+                Some(hc) => hc.alloc_checkpoint_slot_with_tier(tier),
+                None => return,
+            };
+            self.sync_state_unit_evictions(true);
+            if let Some(dst) = allocated {
+                pending_gdn_saves.push((seq_id, t, dst, hash, tier));
+                deferred.push((src, dst, t as i32, hash));
+            }
+        }
+    }
+
+    /// Queues the copies of a finished step's prompt checkpoints that were registered.
+    pub(super) fn queue_prompt_tail_saves(&mut self, deferred: &[(i32, i32, i32, u64)]) {
+        for &(src, dst, tokens, hash) in deferred {
+            if self
+                .hybrid_cache
+                .as_ref()
+                .is_some_and(|hc| hc.contains(hash))
+            {
+                self.pending_tail_saves.push((src, dst, tokens));
+            }
         }
     }
 

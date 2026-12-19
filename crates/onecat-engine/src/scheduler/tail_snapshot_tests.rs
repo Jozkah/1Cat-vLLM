@@ -95,11 +95,12 @@ fn follow_up_turn_reuses_the_answer_up_to_its_last_full_block() {
     let p1 = prompt(100, 3);
     let first = run(&mut s, 1, p1.clone(), 60);
     // 100 prompt + 60 answer tokens, the last one not yet in the KV cache: 159 -> 144.
-    assert_eq!(first.tail_saves.len(), 1, "{:?}", first.tail_saves);
-    let (src, dst, tokens) = first.tail_saves[0];
+    // The prompt's checkpoint (96) is copied after its step, the answer's (144) at the end.
+    let tokens: Vec<i32> = first.tail_saves.iter().map(|s| s.2).collect();
+    assert_eq!(tokens, vec![96, 144], "{:?}", first.tail_saves);
+    let (src, dst, _) = first.tail_saves[1];
     assert!((0..ACTIVE as i32).contains(&src));
     assert!((PREFIX_START..PREFIX_START + 16).contains(&dst));
-    assert_eq!(tokens, 144);
 
     let mut p2 = p1;
     p2.extend(std::iter::repeat_n(7, 60));
@@ -123,8 +124,42 @@ fn without_tail_snapshots_the_follow_up_stops_at_the_prompt() {
 }
 
 #[test]
-fn an_answer_inside_the_prompt_block_saves_nothing() {
+fn an_answer_inside_the_prompt_block_saves_only_the_prompt() {
     let mut s = sched(true);
     let first = run(&mut s, 1, prompt(100, 5), 2);
-    assert!(first.tail_saves.is_empty());
+    let tokens: Vec<i32> = first.tail_saves.iter().map(|s| s.2).collect();
+    assert_eq!(tokens, vec![96]);
+}
+
+#[test]
+fn prompt_checkpoints_do_not_cut_the_prefill_chunk() {
+    let tok = tokenizer();
+    for tail in [false, true] {
+        let mut s = sched(tail);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(GenerateRequest {
+            lora_adapter: None,
+            id: 1,
+            prompt_tokens: prompt(100, 9),
+            vision_images: Vec::new(),
+            mrope_positions: None,
+            mrope_position_delta: 0,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 1,
+                ..SamplingParams::default()
+            },
+            token_mask: None,
+            prefix_leader_id: None,
+            cancel: CancellationToken::new(),
+            tx,
+        });
+        let Some(ScheduledWork::Standard(step)) = s.schedule_next() else {
+            panic!("no step");
+        };
+        let first_chunk = step.seqs[0].chunk_tokens;
+        // Without tail copies the chunk stops at the checkpoint (96); with them it reads all 100.
+        assert_eq!(first_chunk, if tail { 100 } else { 96 });
+        s.commit_step(&step, &[7], &tok);
+    }
 }

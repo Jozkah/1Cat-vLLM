@@ -687,6 +687,7 @@ mod tests {
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             pinned_restore_hashes: Vec::new(),
             released_gdn_slots: Vec::new(),
             tail_saves: Vec::new(),

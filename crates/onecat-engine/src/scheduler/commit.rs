@@ -592,6 +592,7 @@ impl ContinuousScheduler {
         }
 
         self.commit_pending_gdn_saves(&scheduled.pending_gdn_saves);
+        self.queue_prompt_tail_saves(&scheduled.deferred_tail_saves);
         self.free_finished_seqs(&finished_ids);
         (stats, deferred)
     }

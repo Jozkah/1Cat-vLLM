@@ -37,6 +37,7 @@ impl ContinuousScheduler {
         let mut save_gdn_copies = Vec::new();
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
+        let mut deferred_tail_saves = Vec::new();
         let mut ngram_prefix_seeds = Vec::new();
         let mut seqs = Vec::new();
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::new();
@@ -228,7 +229,17 @@ impl ContinuousScheduler {
                 });
             }
 
-            self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+            if self.tail_snapshots {
+                self.plan_prompt_tail_saves(
+                    idx,
+                    start,
+                    end,
+                    &mut pending_gdn_saves,
+                    &mut deferred_tail_saves,
+                );
+            } else {
+                self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+            }
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
@@ -293,6 +304,7 @@ impl ContinuousScheduler {
             hicache_prefetch_ops,
             pinned_restore_hashes,
             pending_gdn_saves,
+            deferred_tail_saves,
             ngram_prefix_seeds,
         })
     }
@@ -534,6 +546,7 @@ impl ContinuousScheduler {
             hicache_prefetch_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
         })
     }
@@ -793,6 +806,7 @@ impl ContinuousScheduler {
             hicache_prefetch_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
         })
     }

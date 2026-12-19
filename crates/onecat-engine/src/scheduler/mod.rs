@@ -163,6 +163,9 @@ pub struct ScheduledStep {
     pub(super) pinned_restore_hashes: Vec<u64>,
     /// `(seq_id, token_count, dst_prefix_slot, boundary_hash, tier)`
     pub(crate) pending_gdn_saves: Vec<(u64, usize, i32, u64, onecat_kv::CheckpointTier)>,
+    /// `(src_active, dst_prefix, token_count, boundary_hash)` window tails of prompt checkpoints
+    /// inside this step's chunks, queued as tail saves once the step has run (`tail_snapshot.rs`).
+    pub(crate) deferred_tail_saves: Vec<(i32, i32, i32, u64)>,
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
