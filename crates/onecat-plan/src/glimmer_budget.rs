@@ -22,8 +22,7 @@ pub(crate) fn ring_split(
     max_chunk: usize,
     kv_cache_bytes: u64,
 ) -> Option<(u64, u64, u64)> {
-    let ring_on =
-        std::env::var("ONECAT_GLIMMER_SWA_RING").map_or(true, |v| v.trim() != "0");
+    let ring_on = std::env::var("ONECAT_GLIMMER_SWA_RING").map_or(true, |v| v.trim() != "0");
     if model_cfg.family != ModelFamily::MuseGlimmer || !ring_on {
         return None;
     }
@@ -41,7 +40,11 @@ pub(crate) fn ring_split(
         WINDOW,
         max_chunk,
         config.max_concurrency.clamp(1, 64),
-        if config.enable_prefix_cache { PREFIX_SLOTS } else { 0 },
+        if config.enable_prefix_cache {
+            PREFIX_SLOTS
+        } else {
+            0
+        },
     );
     let fixed = layout.total_swa_fixed_bytes as u64;
     Some((
