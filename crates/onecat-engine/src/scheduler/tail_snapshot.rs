@@ -9,7 +9,7 @@
 //! For the same reason a prompt checkpoint does not end a prefill chunk: the chunks are those of a
 //! model without prefix state, and each checkpoint inside one is copied once the step has run.
 
-use onecat_kv::CheckpointTier;
+use onecat_kv::{CheckpointTier, HybridStateKind};
 
 use super::{ActiveSequence, ContinuousScheduler};
 
@@ -102,7 +102,7 @@ impl ContinuousScheduler {
             if self
                 .hybrid_cache
                 .as_ref()
-                .is_some_and(|hc| hc.contains(hash))
+                .is_some_and(|hc| holds(hc, hash, dst))
             {
                 self.pending_tail_saves.push((src, dst, tokens));
             }
@@ -159,12 +159,19 @@ impl ContinuousScheduler {
         if self
             .hybrid_cache
             .as_ref()
-            .is_some_and(|hc| hc.contains(boundary_hash))
+            .is_some_and(|hc| holds(hc, boundary_hash, dst_prefix_slot))
         {
             self.pending_tail_saves
                 .push((seq.gdn_slot, dst_prefix_slot, end as i32));
         }
     }
+}
+
+/// Whether the checkpoint at `hash` is the one registered in `slot`: a pinned entry keeps its
+/// own slot and recycles the new one, which must then not be written.
+fn holds(hc: &onecat_kv::HybridPrefixCache, hash: u64, slot: i32) -> bool {
+    hc.get(hash)
+        .is_some_and(|e| matches!(e.state, HybridStateKind::GdnSlot(s) if s == slot))
 }
 
 #[cfg(test)]
