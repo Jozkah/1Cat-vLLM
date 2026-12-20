@@ -671,7 +671,12 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
 
 #[test]
 fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
+    // A V100 leaves 16 SMs beside the 64-SM Main Decode partition, too few for a lane (main-stream
+    // prefill is faster); the compact lane is checked on the same cards with 108 SMs.
     let mut hw = v100_ecc_on_32gb(4);
+    for d in &mut hw {
+        d.sm_count = 108;
+    }
     let model = flash_next_model_cfg();
     let cfg = EngineConfig {
         tp_size: 4,
@@ -693,7 +698,7 @@ fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
     assert_eq!(base.prefill_lane.chunk_full, 4096);
     assert_eq!(compact.prefill_chunk, base.prefill_chunk);
     assert_eq!(compact.prefill_lane.chunk_full, 1024);
-    assert_eq!(compact.prefill_lane.chunk_restricted, 512);
+    assert_eq!(compact.prefill_lane.chunk_restricted, 1024);
     assert_eq!(compact.prefill_lane.decode_reserved_sms(), 64);
     assert!(compact.prefill_lane.prefer_main_when_idle);
     assert!(compact.vram.num_kv_blocks > base.vram.num_kv_blocks);
@@ -715,6 +720,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let policy = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
         compact: true,
+        off: false,
     };
     let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
     assert!(plan.enabled);

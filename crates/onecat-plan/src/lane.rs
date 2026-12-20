@@ -201,6 +201,20 @@ impl PrefillLanePlan {
         nvlink_full_mesh: bool,
         post_weights_free_vram_bytes: u64,
     ) -> Self {
+        let free = post_weights_free_vram_bytes;
+        Self::resolve_for_plan_with(config, first_gpu, model_cfg, nvlink_full_mesh, free, true)
+    }
+
+    /// [`Self::resolve_for_plan`]; `lane: false` (`--no-prefill-lane`) prefills every prompt on
+    /// the main stream.
+    pub fn resolve_for_plan_with(
+        config: &EngineConfig,
+        first_gpu: &DeviceInfo,
+        model_cfg: &ModelConfig,
+        nvlink_full_mesh: bool,
+        post_weights_free_vram_bytes: u64,
+        lane: bool,
+    ) -> Self {
         let mut plan = Self::resolve(
             first_gpu.sm_count,
             first_gpu.sm_major,
@@ -234,7 +248,7 @@ impl PrefillLanePlan {
         plan.chunk_restricted = plan.chunk_restricted.min(plan.chunk_full);
         if config.pp_size > 1 {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
-        } else if !config.prefill_lane {
+        } else if !lane {
             plan.disable("--no-prefill-lane: every prompt is prefilled on the main stream");
         } else if !matches!(
             model_cfg.family,
@@ -750,11 +764,8 @@ mod tests {
         assert_eq!(plan_32gb.chunk_restricted, 2048);
         assert_eq!(plan_32gb.max_concurrent_jobs, 8);
         assert!(plan_32gb.estimated_vram_reserve_bytes > 600 * 1024 * 1024);
-        let cfg_no_lane = EngineConfig {
-            prefill_lane: false,
-            ..cfg_tp4.clone()
-        };
-        let off = PrefillLanePlan::resolve_for_plan(&cfg_no_lane, &gpu, &q27_cfg, true, 22 * GIB);
+        let off =
+            PrefillLanePlan::resolve_for_plan_with(&cfg_tp4, &gpu, &q27_cfg, true, 22 * GIB, false);
         assert!(!off.enabled);
         assert_eq!(off.estimated_vram_reserve_bytes, 0);
 
