@@ -18,7 +18,7 @@ mod single_node_dispatch;
 pub mod telemetry;
 pub(crate) mod types;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -197,6 +197,7 @@ impl OnecatEngine {
         let spec_batch_limit = Arc::new(AtomicUsize::new(usize::MAX));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
+        let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks::default();
         let mut worker_done_rxs = Vec::with_capacity(world_size);
@@ -223,6 +224,7 @@ impl OnecatEngine {
             let limit_clone = Arc::clone(&spec_batch_limit);
             let abort_clone = Arc::clone(&graph_abort);
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
+            let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -244,6 +246,7 @@ impl OnecatEngine {
                         limit_clone,
                         abort_clone,
                         mtp_abort_clone,
+                        lockstep_failed_gen_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
