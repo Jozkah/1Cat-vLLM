@@ -23,6 +23,7 @@ use crate::loader_io::{
     advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
     repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
 };
+use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
 
 #[derive(Debug, Clone)]
@@ -160,8 +161,7 @@ impl WeightArena {
             );
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
-        let skips =
-            crate::loader_vision::drop_for_load(&mut manifest, header.data_bytes, rank).skips;
+        let skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
 
         let arena_bytes = manifest.arena_bytes as usize;
         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
@@ -206,15 +206,11 @@ impl WeightArena {
             let mut done = 0usize;
             while done < file_data_bytes {
                 // ONECAT_VISION=0: this rank's vision runs are not read (loader_vision).
-                let (limit, shift) =
-                    match crate::loader_vision::span(done as u64, &skips, file_data_bytes as u64) {
-                        crate::loader_vision::Span::Skip(to) => {
-                            done = to as usize;
-                            continue;
-                        }
-                        crate::loader_vision::Span::Read { limit, shift } => (limit, shift),
-                    };
-                let this_len = (limit as usize - done).min(chunk_bytes);
+                let Some((this_len, shift)) =
+                    next_read(&mut done, &skips, file_data_bytes, chunk_bytes)
+                else {
+                    continue;
+                };
                 let file_off = header.data_offset + done as u64;
                 let (slot_idx, host_ptr) = ring.acquire()?;
 

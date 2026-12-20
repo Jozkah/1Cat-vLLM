@@ -114,6 +114,23 @@ pub(crate) enum Span {
     Skip(u64),
 }
 
+/// The next read at `*done` as `(length, shift)`, at most `chunk` bytes (see [`span`]); `None`
+/// when `*done` started a skipped run and was moved past it.
+pub(crate) fn next_read(
+    done: &mut usize,
+    skips: &[(u64, u64)],
+    data_bytes: usize,
+    chunk: usize,
+) -> Option<(usize, u64)> {
+    match span(*done as u64, skips, data_bytes as u64) {
+        Span::Skip(to) => {
+            *done = to as usize;
+            None
+        }
+        Span::Read { limit, shift } => Some(((limit as usize - *done).min(chunk), shift)),
+    }
+}
+
 pub(crate) fn span(done: u64, skips: &[(u64, u64)], data_bytes: u64) -> Span {
     let mut shift = 0;
     for &(s0, s1) in skips {
