@@ -431,7 +431,7 @@ static bool try_init_batch_invariant_lt_algo(
   } else if (m <= 64 && n < 16384) {
     cands = kMidM;
     num_cands = 4;
-  } else if (m <= 128 || n <= 512) {
+  } else if (m <= 128 || (n < 512 && m <= 512)) {
     cands = kMedM;
     num_cands = 3;
   }
