@@ -51,6 +51,7 @@ struct Lin {
 }
 
 impl Lin {
+    #[allow(clippy::too_many_arguments)]
     fn gemm(
         &self,
         sess: &Session,
@@ -354,7 +355,7 @@ impl MuseGlimmerVisionTower {
         let m = &self.meta;
         let ps = m.patch_size;
         let cell = ps * m.merge_size;
-        if img.height % cell != 0 || img.width % cell != 0 {
+        if !img.height.is_multiple_of(cell) || !img.width.is_multiple_of(cell) {
             bail!(
                 "Muse-Glimmer picture {}x{} is not a multiple of {cell}",
                 img.height,
