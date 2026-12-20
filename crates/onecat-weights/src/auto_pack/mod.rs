@@ -166,6 +166,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     if let Some(hit) = cache.lookup(&key)?
         && (fmt != SourceFormat::Gguf
             || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
+        && !stale_without_vision(&hit)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT: reusing pre-packed .1cw weights");
         return Ok(hit);
@@ -175,6 +176,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     if let Some(hit) = cache.lookup(&key)?
         && (fmt != SourceFormat::Gguf
             || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
+        && !stale_without_vision(&hit)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
@@ -445,6 +447,15 @@ pub fn pack_hf_safetensors_with_options(
         has_mtp,
         has_dflash2,
     })
+}
+
+/// A cached pack that left out a vision tower the packer now packs is a miss while vision is on.
+fn stale_without_vision(hit: &Path) -> bool {
+    let stale = crate::loader_vision::pack_needs_vision_repack(hit);
+    if stale {
+        info!(pack_dir = %hit.display(), "cached pack has no vision tower (packed before vision was packed); packing again with it");
+    }
+    stale
 }
 
 #[cfg(test)]
