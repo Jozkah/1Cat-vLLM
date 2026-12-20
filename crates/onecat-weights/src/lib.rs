@@ -15,6 +15,7 @@ mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
 pub mod loader;
+pub mod loader_vision;
 mod loader_io;
 pub mod lora;
 pub mod onecw_writer;
