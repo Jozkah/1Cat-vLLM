@@ -191,7 +191,10 @@ fn meta_from_config(root: &Value, tp: usize) -> Result<MuseGlimmerVisionMeta> {
             .unwrap_or(200_092) as i32,
         tp_size: tp,
     };
-    if hidden_size % num_heads != 0 || num_heads % tp != 0 || m.intermediate_size % tp != 0 {
+    if hidden_size % num_heads != 0
+        || num_heads % tp != 0
+        || !m.intermediate_size.is_multiple_of(tp)
+    {
         bail!(
             "Muse-Glimmer vision: hidden {hidden_size}, heads {num_heads}, intermediate {} do not split over tp {tp}",
             m.intermediate_size
