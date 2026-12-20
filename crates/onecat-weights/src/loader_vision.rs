@@ -10,35 +10,7 @@
 
 use crate::format::{ONECW_TENSOR_ALIGN, OnecwManifest};
 
-/// `false` when `ONECAT_VISION` is `0`, `off`, `false` or `no` (any case).
-pub fn vision_switched_on() -> bool {
-    std::env::var("ONECAT_VISION").map_or(true, |v| {
-        !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-const VISION_PREFIXES: &[&str] = &[
-    "visual.",
-    "model.visual.",
-    "vision_encoder.",
-    "vision_language_adapter.",
-    "patch_merger.",
-    "pre_mm_projector_norm.",
-    "vision_tower.",
-    "model.vision_tower.",
-    "multi_modal_projector.",
-    "model.multi_modal_projector.",
-    "embed_vision.",
-    "model.embed_vision.",
-];
-
-/// `true` for tensors that belong to a vision tower or its projector.
-pub fn is_vision_tensor(name: &str) -> bool {
-    VISION_PREFIXES.iter().any(|p| name.starts_with(p))
-}
+pub use onecat_plan::vision_switch::{is_vision_tensor, vision_switched_on};
 
 /// What leaving the vision tensors out did to one rank's manifest.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
