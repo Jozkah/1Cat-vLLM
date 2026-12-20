@@ -368,6 +368,7 @@ fn parse_atem_params(
 
 #[cfg(test)]
 mod tests {
+    use super::{MuseGlimmerAtemStreamParser, ToolDelta};
     use crate::parsers::{OutputStreamParser, ParserFamily, collect_parsed_events, parse_complete};
 
     #[test]
@@ -403,7 +404,14 @@ mod tests {
     fn streams_user_channel_text_incrementally_after_start_header() {
         let mut p = MuseGlimmerAtemStreamParser::new(false, None);
         let mut got = Vec::new();
-        for piece in ["<|start|>assistant", " to=user", "<|message|>", "Hello", " world", "!"] {
+        for piece in [
+            "<|start|>assistant",
+            " to=user",
+            "<|message|>",
+            "Hello",
+            " world",
+            "!",
+        ] {
             for ev in p.push(piece) {
                 if let ToolDelta::Text(t) = ev {
                     got.push(t);
@@ -413,6 +421,43 @@ mod tests {
         // Text must be emitted before `finish`, not held until end of stream.
         assert_eq!(got.concat(), "Hello world!");
         assert!(got.len() >= 3);
+    }
+
+    #[test]
+    fn streams_user_channel_text_when_start_tag_is_split_across_chunks() {
+        let mut p = MuseGlimmerAtemStreamParser::new(false, None);
+        let mut got = Vec::new();
+        for piece in ["<|st", "art|>assistant", " to=user", "<|message|>", "Hi"] {
+            for ev in p.push(piece) {
+                if let ToolDelta::Text(t) = ev {
+                    got.push(t);
+                }
+            }
+        }
+        // The partial `<|st` must be held, then the completed header stripped,
+        // with the text emitted before `finish` and no tag fragments leaked.
+        assert_eq!(got.concat(), "Hi");
+    }
+
+    #[test]
+    fn streams_user_channel_text_when_message_tag_is_split_across_chunks() {
+        let mut p = MuseGlimmerAtemStreamParser::new(false, None);
+        let mut got = Vec::new();
+        for piece in [
+            "<|start|>assistant",
+            " to=user",
+            "<|mess",
+            "age|>",
+            "Hello",
+            " there",
+        ] {
+            for ev in p.push(piece) {
+                if let ToolDelta::Text(t) = ev {
+                    got.push(t);
+                }
+            }
+        }
+        assert_eq!(got.concat(), "Hello there");
     }
 
     #[test]
