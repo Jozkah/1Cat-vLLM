@@ -151,17 +151,16 @@ impl MistralToolStreamParser {
                         .min_by_key(|&(pos, _)| pos);
                     match earliest {
                         Some((pos, CALL_ID_TAG)) => {
-                            let name = self.buf[..pos].trim().to_string();
+                            let raw_head = self.buf[..pos].trim().to_string();
+                            let (name, _) = self.resolve_frame_head(&raw_head);
                             self.buf.drain(..pos + CALL_ID_TAG.len());
                             self.state = State::InCallId { name };
                         }
                         Some((pos, ARGS_TAG)) => {
-                            let name = self.buf[..pos].trim().to_string();
+                            let raw_head = self.buf[..pos].trim().to_string();
+                            let (name, call_id) = self.resolve_frame_head(&raw_head);
                             self.buf.drain(..pos + ARGS_TAG.len());
-                            self.state = State::InArgs {
-                                name,
-                                call_id: None,
-                            };
+                            self.state = State::InArgs { name, call_id };
                         }
                         Some((pos, TOOL_CALLS_TAG)) => {
                             self.buf.drain(..pos + TOOL_CALLS_TAG.len());
@@ -288,7 +287,8 @@ impl MistralToolStreamParser {
                 } else {
                     let is_frame = {
                         let tail = rem[TOOL_CALLS_TAG.len()..].trim();
-                        !tail.is_empty() && self.is_frame_name(tail)
+                        !tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail))
                     };
                     if is_frame {
                         self.saw_frame = true;
@@ -320,7 +320,8 @@ impl MistralToolStreamParser {
                     let tail = rem[TOOL_CALLS_TAG.len()..].trim();
                     tail.starts_with('[')
                         || tail.starts_with('{')
-                        || (!tail.is_empty() && self.is_frame_name(tail))
+                        || (!tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail)))
                 };
                 if is_frame || rem.is_empty() {
                     Vec::new()
@@ -347,14 +348,17 @@ impl MistralToolStreamParser {
         if trimmed.starts_with('[') || trimmed.starts_with('{') {
             return PendingDecision::Frame;
         }
+        if self.malformed_marker_starts_with_quote(trimmed) {
+            return PendingDecision::Frame;
+        }
         let earliest = [CALL_ID_TAG, ARGS_TAG, TOOL_CALLS_TAG]
             .into_iter()
             .filter_map(|tag| trimmed.find(tag).map(|pos| (pos, tag)))
             .min_by_key(|&(pos, _)| pos);
         match earliest {
             Some((pos, _)) => {
-                let name = trimmed[..pos].trim();
-                if self.is_frame_name(name) {
+                let head = trimmed[..pos].trim();
+                if self.is_frame_name(head) || self.is_malformed_frame_head(head) {
                     PendingDecision::Frame
                 } else {
                     PendingDecision::Prose
@@ -382,6 +386,68 @@ impl MistralToolStreamParser {
             && !name
                 .chars()
                 .any(|c| c.is_whitespace() || c == '`' || c.is_control())
+    }
+
+    /// A declared tool name followed immediately by a quote is a garbled frame start
+    /// (e.g. a schema echo like `read":["path"] ...`), not prose.
+    fn malformed_marker_starts_with_quote(&self, trimmed: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, trimmed).is_some_and(|(_, tail)| tail.starts_with('"'))
+    }
+
+    fn is_malformed_frame_head(&self, head: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, head)
+            .is_some_and(|(_, tail)| !tail.is_empty() && is_malformed_frame_tail(tail))
+    }
+
+    /// Some Tekken outputs garble the name/call-id boundary before `[ARGS]`
+    /// (e.g. `[TOOL_CALLS]bash<garbage>call_<id>[ARGS]{...}`). Recover the declared
+    /// tool name and trailing call id instead of leaking the frame as prose.
+    fn resolve_frame_head(&self, head: &str) -> (String, Option<String>) {
+        let head = head.trim();
+        if self.is_frame_name(head) {
+            return (head.to_string(), None);
+        }
+        if let Some(schemas) = &self.schemas
+            && let Some((name, tail)) = Self::declared_tool_prefix(schemas, head)
+            && !tail.is_empty()
+            && is_malformed_frame_tail(tail)
+        {
+            return (
+                name.to_string(),
+                malformed_tail_call_id(tail).map(ToOwned::to_owned),
+            );
+        }
+        (head.to_string(), None)
+    }
+
+    fn declared_tool_prefix<'a>(
+        schemas: &ToolParamSchemaIndex,
+        text: &'a str,
+    ) -> Option<(&'a str, &'a str)> {
+        let max = text
+            .char_indices()
+            .nth(128)
+            .map_or(text.len(), |(idx, _)| idx);
+        let mut end = max;
+        loop {
+            let candidate = &text[..end];
+            if !candidate.is_empty() && schemas.contains_tool(candidate) {
+                return Some((candidate, &text[end..]));
+            }
+            if end == 0 {
+                return None;
+            }
+            end = text[..end]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(idx, _)| idx);
+        }
     }
 
     fn candidate_may_be_frame_name(trimmed: &str) -> bool {
@@ -458,6 +524,57 @@ fn is_tag_prefix(s: &str) -> bool {
         || CALL_ID_TAG.starts_with(s)
         || ARGS_TAG.starts_with(s)
         || TOOL_CALLS_TAG.starts_with(s)
+}
+
+/// Decide whether `tail` after a declared tool-name prefix is garbled frame material
+/// rather than prose. Accept punctuation-bearing garble (e.g. `.escall_placeholder`,
+/// `read_<id>`) and quote-led schema echoes, but require at least one alphanumeric or
+/// non-ASCII character so prose suffixes like a trailing `read.` stay content.
+fn is_malformed_frame_tail(tail: &str) -> bool {
+    if tail.is_empty() || tail.len() > 128 {
+        return false;
+    }
+    if tail.chars().any(|c| c.is_control() || c == '`') {
+        return false;
+    }
+    let has_word = tail
+        .chars()
+        .any(|c| c.is_alphanumeric() || (c as u32 > 0x7f && !c.is_whitespace()));
+    if !has_word {
+        return false;
+    }
+    tail.starts_with('"') || !tail.chars().any(char::is_whitespace)
+}
+
+fn malformed_tail_call_id(tail: &str) -> Option<&str> {
+    let mut start = tail.len();
+    for (idx, c) in tail.char_indices().rev() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let trailing = &tail[start..];
+    let mut best: Option<&str> = None;
+    for prefix in ["call_", "icall_"] {
+        let Some(pos) = trailing.rfind(prefix) else {
+            continue;
+        };
+        let candidate = &trailing[pos..];
+        let suffix = &candidate[prefix.len()..];
+        if !suffix.is_empty()
+            && !suffix.eq_ignore_ascii_case("placeholder")
+            && candidate.len() <= 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && best.is_none_or(|prev| candidate.len() > prev.len())
+        {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 // Some Tekken outputs substitute [ARGS] for [CALL_ID]. Only accept the
@@ -579,3 +696,7 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
 #[cfg(test)]
 #[path = "mistral_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mistral_tools_parity_tests.rs"]
+mod parity_tests;
