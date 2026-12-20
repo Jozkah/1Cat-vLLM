@@ -9,6 +9,7 @@ mod draft_ring;
 mod layers;
 mod runner;
 mod types;
+mod vision;
 
 use std::fs;
 use std::sync::Arc;
@@ -60,6 +61,8 @@ pub struct MuseGlimmerRank {
     num_prefix_state_slots: usize,
     /// Snapshots of the drafter's window tail when its KV is in the ring.
     df_tails: Option<self::draft_ring::DraftTails>,
+    /// Picture tower and its cache (None: vision off or no sidecar).
+    vision: Option<self::vision::MuseGlimmerVisionState>,
 }
 
 impl MuseGlimmerRank {
@@ -296,6 +299,17 @@ impl MuseGlimmerRank {
             ),
             _ => 0,
         };
+        let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
+            sess,
+            None,
+            arena.pack_dir(),
+            rank,
+            tp,
+            stream,
+        )? {
+            Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),
+            None => (None, 0, 0),
+        };
         let total_kv_blocks = budget::budget_shared_kv_blocks(
             sess,
             &arena,
@@ -309,7 +323,8 @@ impl MuseGlimmerRank {
             df_ring,
             df_max_batch,
             max_step_tokens,
-            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes) + df_ring_bytes,
+            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes) + df_ring_bytes + vision_scratch,
+            vision_weights,
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
@@ -459,6 +474,7 @@ impl MuseGlimmerRank {
                 prefix_state_slots = num_prefix_state_slots,
                 draft_ring = df_ring,
                 draft_ring_mib = df_ring_bytes >> 20,
+                has_vision = vision.is_some(),
                 "initialized MuseGlimmerRank runner"
             );
         }
@@ -499,6 +515,7 @@ impl MuseGlimmerRank {
             usable_state_slots,
             num_prefix_state_slots,
             df_tails,
+            vision,
         })
     }
 
@@ -610,6 +627,7 @@ impl MuseGlimmerRank {
             &ptrs,
             cancel,
             stream,
+            self.vision.as_mut(),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);

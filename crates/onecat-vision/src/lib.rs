@@ -13,6 +13,8 @@ pub mod gemma4_vit;
 pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;
+pub mod muse_glimmer_vit;
+pub mod pil_resample;
 mod pixtral_preprocess;
 pub mod pixtral_vit;
 pub mod preprocess;
