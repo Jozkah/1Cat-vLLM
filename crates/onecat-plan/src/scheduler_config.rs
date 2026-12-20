@@ -169,6 +169,9 @@ pub struct SchedulerPolicyConfig {
     /// Cap private lane scratch while keeping the main prefill chunk unchanged.
     #[serde(default)]
     pub compact_prefill_lane: bool,
+    /// Prefill every prompt on the main stream (no Same-GPU Mini-PD Prefill Lane).
+    #[serde(default)]
+    pub no_prefill_lane: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -189,6 +192,7 @@ impl Default for SchedulerPolicyConfig {
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
             compact_prefill_lane: false,
+            no_prefill_lane: false,
         }
     }
 }

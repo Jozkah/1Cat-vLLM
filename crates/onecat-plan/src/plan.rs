@@ -496,6 +496,7 @@ impl SM70ExecutionPlan {
             crate::lane_policy::LanePolicy {
                 nvlink_full_mesh,
                 compact: scheduler.compact_prefill_lane,
+                off: scheduler.no_prefill_lane,
             },
             spec_budget,
             scheduler.prefix_state_vram_ratio,

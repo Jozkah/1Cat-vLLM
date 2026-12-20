@@ -107,9 +107,6 @@ pub struct EngineConfig {
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
     pub spec_dynamic: bool,
-    /// Same-GPU Mini-PD Prefill Lane (`false` prefills every prompt on the main stream).
-    #[serde(default = "default_true")]
-    pub prefill_lane: bool,
 }
 
 impl Default for EngineConfig {
@@ -140,7 +137,6 @@ impl Default for EngineConfig {
             mtp_steps: 4,
             hicache_cpu_gb: 0.0,
             spec_dynamic: true,
-            prefill_lane: true,
         }
     }
 }

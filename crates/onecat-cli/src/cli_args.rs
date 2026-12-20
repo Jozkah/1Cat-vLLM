@@ -35,6 +35,9 @@ pub(crate) struct SchedulerCliArgs {
     /// Keeps the existing hardware requirements and restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
+    /// Disable the Same-GPU Mini-PD Prefill Lane (prefill every prompt on the main stream).
+    #[arg(long)]
+    pub(crate) no_prefill_lane: bool,
 }
 
 impl SchedulerCliArgs {
@@ -49,6 +52,7 @@ impl SchedulerCliArgs {
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
+            no_prefill_lane: self.no_prefill_lane,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -154,9 +158,6 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
-        /// Disable the Same-GPU Mini-PD Prefill Lane (prefill every prompt on the main stream).
-        #[arg(long)]
-        no_prefill_lane: bool,
         #[arg(long)]
         no_strict: bool,
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
@@ -432,9 +433,6 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
-        /// Disable the Same-GPU Mini-PD Prefill Lane (prefill every prompt on the main stream).
-        #[arg(long)]
-        no_prefill_lane: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
