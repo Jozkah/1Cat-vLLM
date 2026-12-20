@@ -49,9 +49,8 @@ fn arch_granularity_rounding_sm80_and_sm90() {
 
 #[test]
 fn auto_disables_on_low_vram() {
-    let reserve = (LANE_ACTIVATION_SCRATCH_BYTES
-        + LANE_COMM_STAGING_BYTES
-        + LANE_CUBLAS_HANDLE_BYTES) as u64;
+    let reserve =
+        (LANE_ACTIVATION_SCRATCH_BYTES + LANE_COMM_STAGING_BYTES + LANE_CUBLAS_HANDLE_BYTES) as u64;
     let low = PrefillLanePlan::resolve(80, 7, 0, reserve + 2 * GIB - 1, 4, true, 4, true);
     assert!(!low.enabled);
     assert!(
@@ -229,8 +228,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
     };
     // 4x16GB V100 (~7.65 GiB post-weight free): MUST keep chunk_full = 2048 for KV budget.
     let free_16gb = 7 * GIB + 665 * 1024 * 1024;
-    let plan_16gb =
-        PrefillLanePlan::resolve_for_plan(&cfg_tp4, &gpu, &q27_cfg, true, free_16gb);
+    let plan_16gb = PrefillLanePlan::resolve_for_plan(&cfg_tp4, &gpu, &q27_cfg, true, free_16gb);
     assert!(plan_16gb.enabled);
     assert_eq!(plan_16gb.chunk_full, 2048);
     assert_eq!(plan_16gb.chunk_restricted, 1024);
