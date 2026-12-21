@@ -169,9 +169,13 @@ pub(crate) fn pack_left_vision_out(pack_meta: &str) -> bool {
 
 /// [`pack_left_vision_out`] for the pack in `pack_dir`, when vision is switched on.
 pub(crate) fn pack_needs_vision_repack(pack_dir: &std::path::Path) -> bool {
-    vision_switched_on()
+    let stale = vision_switched_on()
         && std::fs::read_to_string(pack_dir.join("pack_meta.json"))
-            .is_ok_and(|meta| pack_left_vision_out(&meta))
+            .is_ok_and(|meta| pack_left_vision_out(&meta));
+    if stale {
+        tracing::info!(pack_dir = %pack_dir.display(), "cached pack has no vision tower (packed before vision was packed); packing again with it");
+    }
+    stale
 }
 
 #[cfg(test)]

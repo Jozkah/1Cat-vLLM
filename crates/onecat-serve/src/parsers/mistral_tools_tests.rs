@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit and SSE tests for the streaming Mistral tool-call parser.
-
 use super::*;
 use crate::openai_stream::ChatSseDriver;
 use crate::parsers::{
