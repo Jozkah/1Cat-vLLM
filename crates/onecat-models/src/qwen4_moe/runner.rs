@@ -470,11 +470,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.dflash2
-            .as_ref()
-            .map(|d| d.shared.max_batch)
-            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
-            .unwrap_or(0)
+        self.max_spec_batch()
     }
 
     fn can_replay_mtp_graphs(&self, comm: Option<&Comm>) -> bool {
@@ -507,6 +503,20 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, stream)
+    }
+
+    fn has_sampled_mtp_draft(&self, bucket_size: usize) -> bool {
+        self.can_sample_draft_dmtp(bucket_size)
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_mtp_draft_prepared_dmtp(sess, comm, bucket_size, true, stream)
     }
 
     fn prepare_mtp_verify_capture(
@@ -603,11 +613,19 @@ impl ModelRunner for Qwen4MoeRank {
         self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)
     }
 
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.launch_sync_in_round(sess, comm, graph_cache, sync, stream)
+    }
+
     fn mtp_sync_launched_in_round(&self) -> bool {
-        self.dflash2
-            .as_ref()
-            .is_some_and(|df| df.sync_launched_in_round)
-            || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+        self.sync_launched_in_round()
     }
 
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
