@@ -14,7 +14,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena, UnifiedLmHead,
+    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena, SampledDraft,
+    UnifiedLmHead,
 };
 
 use super::mtp_round::mtp_round_meta_offsets;
@@ -222,7 +223,7 @@ pub(super) struct Qwen4MtpState {
     pub(super) last_verify_k: usize,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_used_graph: bool,
-    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub(super) sampled: SampledDraft,
     pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
@@ -627,7 +628,7 @@ pub(super) fn init_mtp_state(
         last_verify_k: 0,
         last_verify_eff_b: 0,
         last_verify_used_graph: false,
-        stochastic: None,
+        sampled: SampledDraft::alloc(sess, max_b, k_cap, tp_size, stream)?,
         last_draft_dist: None,
     })
 }
