@@ -23,13 +23,7 @@ __device__ __forceinline__ size_t idx_direct_at(uint32_t slot, int phase, int ra
               static_cast<size_t>(kDirectMaxRows) + row) * 64u;
 }
 
-struct IdxDirectPeers {
-  const onecat::comm::P2PDevTable* tbl;        // ends a wait when a rank fails
-  uint4* buf[onecat::comm::kTopkDirectRanks];  // every rank's receive buffer
-  const uint4* mine;                           // this rank's
-  uint32_t* state;                             // tag, blocks done, arrivals, sums, split counts
-  int32_t rank;
-};
+using IdxDirectPeers = onecat::comm::DirectPeers;
 
 template <int W>
 __global__ __launch_bounds__(256, 2) void mla_index_topk_direct_kernel(

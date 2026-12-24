@@ -7938,6 +7938,16 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatDcpMqaKvWriteDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_dsa_round_prep(
+        comm: OnecatComm,
+        norm: *const OnecatLayerNormDesc,
+        kv: *const OnecatDcpMqaKvWriteDesc,
+        index: *const OnecatDsaIndexerPrepDesc,
+        q: *const ::core::ffi::c_void,
+        q_dim: i32,
+        gathered: *mut *const ::core::ffi::c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_gdp_forward(
         sess: OnecatSession,
         desc: *const OnecatGdpStepDesc,

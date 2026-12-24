@@ -98,8 +98,15 @@ inline constexpr int kTopkDirectMaxRows = 64;
 inline constexpr int kTopkDirectArrivals = 64;
 inline constexpr int kTopkDirectSums = 256;
 inline constexpr int kTopkDirectCounts = kTopkDirectSums + 2 * kTopkDirectMaxRows * 256;
+inline constexpr size_t kTopkDirectPackets =
+    size_t{2 * 2 * kTopkDirectRanks * kTopkDirectMaxRows * 64};
+// Behind the packets, without tags: the ranks' attention queries of a round (dsa_indexer_prep.cu).
+inline constexpr int kDirectQueryNumbers = 1024;  // A row, at most.
+inline constexpr size_t kDirectQueriesAt = kTopkDirectPackets;
 inline constexpr size_t kTopkDirectBufBytes =
-    size_t{2 * 2 * kTopkDirectRanks * kTopkDirectMaxRows * 64} * sizeof(uint4);
+    (kTopkDirectPackets +
+     size_t{kTopkDirectRanks * kTopkDirectMaxRows * kDirectQueryNumbers / 8}) *
+    sizeof(uint4);
 inline constexpr size_t kTopkDirectStateBytes =
     size_t{kTopkDirectCounts} * sizeof(uint32_t) + size_t{kTopkDirectMaxRows * 32} * sizeof(uint4);
 
@@ -128,6 +135,15 @@ struct P2PDevTable {
   // end instead of waiting for ever. Null in a group that runs its collectives
   // on the host (no kernel of it reads the table).
   const uint32_t* abort_flag;
+};
+
+// What a kernel that exchanges rows with three other ranks while it runs needs of its group.
+struct DirectPeers {
+  const P2PDevTable* tbl;        // Ends a wait when a rank fails.
+  uint4* buf[kTopkDirectRanks];  // Every rank's receive buffer.
+  const uint4* mine;             // This rank's.
+  uint32_t* state;               // Tag, blocks done, then the top-k's own counters.
+  int32_t rank;
 };
 
 struct CpuBarrier {
@@ -497,6 +513,21 @@ struct P2PGroup {
     }
   }
 };
+
+// The buffers of `DirectPeers` for this rank; false in a group without them.
+inline bool direct_peers_of(OnecatComm comm, DirectPeers* out) {
+  const P2PGroup* group = comm == nullptr ? nullptr : comm->p2p_group.get();
+  if (group == nullptr || comm->world_size != kTopkDirectRanks ||
+      group->topk_direct_state[comm->rank] == nullptr) {
+    return false;
+  }
+  out->tbl = group->dev_tables[comm->rank];
+  for (int r = 0; r < kTopkDirectRanks; ++r) out->buf[r] = group->topk_direct_buf[r];
+  out->mine = out->buf[comm->rank];
+  out->state = group->topk_direct_state[comm->rank];
+  out->rank = comm->rank;
+  return true;
+}
 
 // ---- SM70 PTX system-scope atomic/cache-bypass helpers (zero lmem) ----
 

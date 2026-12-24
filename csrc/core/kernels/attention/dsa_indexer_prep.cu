@@ -5,11 +5,13 @@
 // and DCP-Sharded MQA/GQA Paged KV Cache Write (FP16 / UE8M0 FP8 E4M3 / INT8).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0B.
 
+#include "comm/nvlink_comm_common.cuh"
 #include "kernels/common/core_common.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 
 namespace {
 
@@ -160,6 +162,24 @@ __device__ __forceinline__ uint4 ln_norm_u4(uint4 xv, uint4 wv, uint4 bv,
                     ln_norm_pair_u32(xv.w, wv.w, bv.w, has_bias, mean, rstd));
 }
 
+// Mean and 1 / sqrt(variance + eps) of a row that a block of 256 threads holds,
+// two pieces each.
+__device__ __forceinline__ float2 ln_stats_vec8(uint4 v0, uint4 v1, bool has0,
+                                                bool has1, int32_t hidden_size,
+                                                float eps, float* smem) {
+  const float sum =
+      (has0 ? ln_sum_u4(v0) : 0.0f) + (has1 ? ln_sum_u4(v1) : 0.0f);
+  const float mean =
+      block_reduce_sum<8>(sum, smem) / static_cast<float>(hidden_size);
+
+  const float var_sum =
+      (has0 ? ln_var_u4(v0, mean) : 0.0f) + (has1 ? ln_var_u4(v1, mean) : 0.0f);
+  const float rstd = rsqrtf(block_reduce_sum<8>(var_sum, smem) /
+                                static_cast<float>(hidden_size) +
+                            eps);
+  return make_float2(mean, rstd);
+}
+
 __global__ __launch_bounds__(256, 4) void layernorm_fp16_vec8_reg_kernel(
     const __half* input, const __half* __restrict__ weight,
     const __half* __restrict__ bias, __half* output, int32_t num_tokens,
@@ -183,18 +203,9 @@ __global__ __launch_bounds__(256, 4) void layernorm_fp16_vec8_reg_kernel(
   const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
   const uint4 v0 = has0 ? x_v[tid] : z4;
   const uint4 v1 = has1 ? x_v[tid + 256] : z4;
-
-  const float sum = (has0 ? ln_sum_u4(v0) : 0.0f) +
-                    (has1 ? ln_sum_u4(v1) : 0.0f);
-  const float mean =
-      block_reduce_sum<8>(sum, smem) / static_cast<float>(hidden_size);
-
-  const float var_sum = (has0 ? ln_var_u4(v0, mean) : 0.0f) +
-                        (has1 ? ln_var_u4(v1, mean) : 0.0f);
-  const float rstd =
-      rsqrtf(block_reduce_sum<8>(var_sum, smem) /
-                 static_cast<float>(hidden_size) +
-             eps);
+  const float2 stats =
+      ln_stats_vec8(v0, v1, has0, has1, hidden_size, eps, smem);
+  const float mean = stats.x, rstd = stats.y;
 
   const bool has_bias = (b_v != nullptr);
   if (has0) {
@@ -322,6 +333,48 @@ __global__ __launch_bounds__(256, 4) void layernorm_fp16_generic_kernel(
 //    64 threads (2 warps) per token: warp 0 = group [0..63], warp 1 = [64..127]
 // ============================================================================
 
+// One token's index key in two warps, each with a group of 64 numbers:
+// LayerNorm in FP32, rounded to FP16, then symmetric INT8 with a scale per
+// group (matches mla_indexer_v4). `sync` is a barrier of the two warps.
+template <typename Sync>
+__device__ __forceinline__ void dsa_store_index_key(
+    float2 x, float2 w, float2 b, int32_t grp, int32_t lane, float norm_eps,
+    int64_t dst_row, int8_t* k_cache_i8, float* k_scales_fp32, float* s_warp,
+    Sync sync) {
+  const float wsum = warp_reduce_sum(x.x + x.y);
+  if (lane == 0) s_warp[grp] = wsum;
+  sync();
+  const float mean = (s_warp[0] + s_warp[1]) / 128.0f;
+  sync();
+
+  const float dx0 = x.x - mean;
+  const float dx1 = x.y - mean;
+  const float wvar = warp_reduce_sum(fmaf(dx0, dx0, dx1 * dx1));
+  if (lane == 0) s_warp[grp] = wvar;
+  sync();
+  const float rstd = rsqrtf((s_warp[0] + s_warp[1]) / 128.0f + norm_eps);
+
+  const half2 nh =
+      __floats2half2_rn(fmaf(dx0 * rstd, w.x, b.x), fmaf(dx1 * rstd, w.y, b.y));
+  const float2 nf = __half22float2(nh);
+
+  const float amax = warp_reduce_max(fmaxf(fabsf(nf.x), fabsf(nf.y)));
+  const float scale = fmaxf(amax / 127.0f, 1e-12f);
+  const float inv_scale = 1.0f / scale;
+  const uint8_t q0 = dsa_quant_sym_i8(nf.x, inv_scale);
+  const uint8_t q1 = dsa_quant_sym_i8(nf.y, inv_scale);
+
+  int8_t* dst_grp = k_cache_i8 + dst_row * 128 + (grp << 6);
+  if ((reinterpret_cast<uintptr_t>(dst_grp) & 1u) == 0u) {
+    reinterpret_cast<uint16_t*>(dst_grp)[lane] = static_cast<uint16_t>(
+        static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 8));
+  } else {
+    dst_grp[lane * 2] = static_cast<int8_t>(q0);
+    dst_grp[lane * 2 + 1] = static_cast<int8_t>(q1);
+  }
+  if (lane == 0) k_scales_fp32[dst_row * 2 + grp] = scale;
+}
+
 __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
     const __half* __restrict__ k_raw_fp16,
     const __half* __restrict__ k_norm_weight_fp16,
@@ -360,47 +413,15 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
   const int32_t lane = tid & 31;  // 0..31 (2 elements per lane)
   const int32_t d0 = (grp << 6) + (lane << 1);
 
-  // 3. Exact FP32 LayerNorm over 128 elements, rounded to FP16 then FP32.
+  // 3. Exact FP32 LayerNorm over 128 elements, then per-64-group INT8.
   const float2 x =
       dsa_load_half2_safe(k_raw_fp16 + static_cast<int64_t>(tok) * 128 + d0);
-  const float wsum = warp_reduce_sum(x.x + x.y);
-  if (lane == 0) s_warp[grp] = wsum;
-  __syncthreads();
-  const float mean = (s_warp[0] + s_warp[1]) / 128.0f;
-  __syncthreads();
-
-  const float dx0 = x.x - mean;
-  const float dx1 = x.y - mean;
-  const float wvar = warp_reduce_sum(fmaf(dx0, dx0, dx1 * dx1));
-  if (lane == 0) s_warp[grp] = wvar;
-  __syncthreads();
-  const float rstd = rsqrtf((s_warp[0] + s_warp[1]) / 128.0f + norm_eps);
-
   const float2 w = dsa_load_half2_safe(k_norm_weight_fp16 + d0);
   const float2 b = (k_norm_bias_fp16 != nullptr)
                        ? dsa_load_half2_safe(k_norm_bias_fp16 + d0)
                        : make_float2(0.0f, 0.0f);
-  const half2 nh = __floats2half2_rn(fmaf(dx0 * rstd, w.x, b.x),
-                                     fmaf(dx1 * rstd, w.y, b.y));
-  const float2 nf = __half22float2(nh);
-
-  // 4. Per-64-group symmetric INT8 quantization (matches mla_indexer_v4).
-  const float amax = warp_reduce_max(fmaxf(fabsf(nf.x), fabsf(nf.y)));
-  const float scale = fmaxf(amax / 127.0f, 1e-12f);
-  const float inv_scale = 1.0f / scale;
-  const uint8_t q0 = dsa_quant_sym_i8(nf.x, inv_scale);
-  const uint8_t q1 = dsa_quant_sym_i8(nf.y, inv_scale);
-
-  int8_t* dst_grp = k_cache_i8 + dst_row * 128 + (grp << 6);
-  if ((reinterpret_cast<uintptr_t>(dst_grp) & 1u) == 0u) {
-    reinterpret_cast<uint16_t*>(dst_grp)[lane] =
-        static_cast<uint16_t>(static_cast<uint32_t>(q0) |
-                              (static_cast<uint32_t>(q1) << 8));
-  } else {
-    dst_grp[lane * 2] = static_cast<int8_t>(q0);
-    dst_grp[lane * 2 + 1] = static_cast<int8_t>(q1);
-  }
-  if (lane == 0) k_scales_fp32[dst_row * 2 + grp] = scale;
+  dsa_store_index_key(x, w, b, grp, lane, norm_eps, dst_row, k_cache_i8,
+                      k_scales_fp32, s_warp, [] { __syncthreads(); });
 }
 
 // ============================================================================
@@ -413,42 +434,15 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
 //    with ZERO shared memory, ZERO barriers, and lmem == 0B.
 // ============================================================================
 
+// A warp writes one token's keys or values of one head: 256 numbers, eight a
+// lane.
 template <OnecatKvCodec kCodec>
-__global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
-    const __half* __restrict__ k_src_fp16,
-    const __half* __restrict__ v_src_fp16, void* __restrict__ k_cache,
-    void* __restrict__ v_cache, float* __restrict__ k_scales,
-    float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions, int32_t num_tokens,
-    int32_t k_row_stride, int32_t v_row_stride, int32_t num_kv_heads,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t dcp_mask,
-    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
-    int32_t phys_dummy_block, float fp8_amax_floor) {
-  const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t kvh = static_cast<int32_t>(blockIdx.y);
-  if (tok >= num_tokens || kvh >= num_kv_heads) return;
-
-  const int64_t slot_row = dsa_resolve_dcp_slot_row(
-      tok, block_table, token_to_seq, positions, max_blocks_per_seq, block_size,
-      dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
-  if (slot_row < 0) return;
-
-  const int64_t slot_h = slot_row * num_kv_heads + kvh;
+__device__ __forceinline__ void dsa_store_kv_d256(uint4 raw, int32_t lane,
+                                                  int64_t slot_h,
+                                                  void* dst_cache,
+                                                  float* dst_scales,
+                                                  float fp8_amax_floor) {
   const int64_t kv_base = slot_h << 8;
-  const int32_t wid = static_cast<int32_t>(threadIdx.x) >> 5;   // 0=K, 1=V
-  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;  // 8 elems/lane
-
-  const __half* src =
-      (wid == 0)
-          ? (k_src_fp16 + static_cast<int64_t>(tok) * k_row_stride +
-             static_cast<int64_t>(kvh) * 256)
-          : (v_src_fp16 + static_cast<int64_t>(tok) * v_row_stride +
-             static_cast<int64_t>(kvh) * 256);
-  void* dst_cache = (wid == 0) ? k_cache : v_cache;
-  float* dst_scales = (wid == 0) ? k_scales : v_scales;
-
-  const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
   if constexpr (kCodec == ONECAT_KV_FP16) {
     reinterpret_cast<uint4*>(static_cast<__half*>(dst_cache) + kv_base)[lane] =
         raw;
@@ -537,6 +531,44 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
         make_uint2(lo, hi);
     if (lane == 0) dst_scales[slot_h] = scale;
   }
+}
+
+template <OnecatKvCodec kCodec>
+__global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
+    const __half* __restrict__ k_src_fp16,
+    const __half* __restrict__ v_src_fp16, void* __restrict__ k_cache,
+    void* __restrict__ v_cache, float* __restrict__ k_scales,
+    float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ positions, int32_t num_tokens,
+    int32_t k_row_stride, int32_t v_row_stride, int32_t num_kv_heads,
+    int32_t max_blocks_per_seq, int32_t block_size, int32_t dcp_mask,
+    int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
+    int32_t phys_dummy_block, float fp8_amax_floor) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t kvh = static_cast<int32_t>(blockIdx.y);
+  if (tok >= num_tokens || kvh >= num_kv_heads) return;
+
+  const int64_t slot_row = dsa_resolve_dcp_slot_row(
+      tok, block_table, token_to_seq, positions, max_blocks_per_seq, block_size,
+      dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
+  if (slot_row < 0) return;
+
+  const int64_t slot_h = slot_row * num_kv_heads + kvh;
+  const int32_t wid = static_cast<int32_t>(threadIdx.x) >> 5;   // 0=K, 1=V
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;  // 8 elems/lane
+
+  const __half* src =
+      (wid == 0) ? (k_src_fp16 + static_cast<int64_t>(tok) * k_row_stride +
+                    static_cast<int64_t>(kvh) * 256)
+                 : (v_src_fp16 + static_cast<int64_t>(tok) * v_row_stride +
+                    static_cast<int64_t>(kvh) * 256);
+  void* dst_cache = (wid == 0) ? k_cache : v_cache;
+  float* dst_scales = (wid == 0) ? k_scales : v_scales;
+
+  const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+  dsa_store_kv_d256<kCodec>(raw, lane, slot_h, dst_cache, dst_scales,
+                            fp8_amax_floor);
 }
 
 template <OnecatKvCodec kCodec>
@@ -640,6 +672,166 @@ OnecatStatus dispatch_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
         desc->fp8_amax_floor);
   }
   return check_kernel_launch("onecat_dcp_mqa_kv_write");
+}
+
+// ============================================================================
+// 4. The three of them and the all-gather of the attention's queries in one
+//    launch, for the few rows of a decode round. Grid: [tokens, 2], 256
+//    threads. One block norms the token's input of the index search. The other
+//    sends its queries to every rank (four warps) and writes its keys and
+//    values (two) and its index key (two). None of these waits for another,
+//    and nothing here waits for a rank: the queries are complete behind the
+//    next launch that does.
+// ============================================================================
+
+struct DsaRoundPrep {
+  OnecatLayerNormDesc norm;
+  OnecatDcpMqaKvWriteDesc kv;
+  OnecatDsaIndexerPrepDesc index;
+  const uint4* q;
+  // This rank's part of every rank's queries.
+  uint4* to[onecat::comm::kTopkDirectRanks];
+  int32_t q_pieces;  // Of eight numbers, a token.
+  int32_t dcp_shift;
+};
+
+template <OnecatKvCodec kCodec>
+__global__ __launch_bounds__(256, 4)
+void dsa_round_prep_kernel(DsaRoundPrep a) {
+  __shared__ float smem[8];
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5,
+                lane = tid & 31;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+  if (blockIdx.y == 0) {
+    const OnecatLayerNormDesc& n = a.norm;
+    const int32_t vec8 = n.hidden_size >> 3, i1 = tid + 256;
+    const bool has0 = tid < vec8, has1 = i1 < vec8,
+               has_bias = n.bias != nullptr;
+    const uint4* x =
+        static_cast<const uint4*>(n.input) + static_cast<int64_t>(tok) * vec8;
+    const uint4* w = static_cast<const uint4*>(n.weight);
+    const uint4* b = static_cast<const uint4*>(n.bias);
+    uint4* out =
+        static_cast<uint4*>(n.output) + static_cast<int64_t>(tok) * vec8;
+    const uint4 v0 = has0 ? __ldg(x + tid) : z4, v1 = has1 ? __ldg(x + i1) : z4;
+    const uint4 w0 = has0 ? __ldg(w + tid) : z4, w1 = has1 ? __ldg(w + i1) : z4;
+    const uint4 b0 = has0 && has_bias ? __ldg(b + tid) : z4;
+    const uint4 b1 = has1 && has_bias ? __ldg(b + i1) : z4;
+    const float2 s =
+        ln_stats_vec8(v0, v1, has0, has1, n.hidden_size, n.eps, smem);
+    if (has0) out[tid] = ln_norm_u4(v0, w0, b0, has_bias, s.x, s.y);
+    if (has1) out[i1] = ln_norm_u4(v1, w1, b1, has_bias, s.x, s.y);
+    return;
+  }
+
+  if (warp < 4) {
+    if (tid < a.q_pieces) {
+      const int64_t at = static_cast<int64_t>(tok) * a.q_pieces + tid;
+      const uint4 v = __ldg(a.q + at);
+#pragma unroll
+      for (int r = 0; r < onecat::comm::kTopkDirectRanks; ++r) a.to[r][at] = v;
+    }
+    return;
+  }
+
+  const OnecatDcpMqaKvWriteDesc& kv = a.kv;
+  const OnecatDsaIndexerPrepDesc& p = a.index;
+  const auto slot = [&] {
+    return dsa_resolve_dcp_slot_row(
+        tok, kv.block_table, kv.token_to_seq, kv.positions,
+        kv.max_blocks_per_seq, kv.block_size, kv.dcp_size - 1, a.dcp_shift,
+        kv.dcp_rank, kv.virtual_dummy_block, kv.phys_dummy_block);
+  };
+  if (warp < 6) {
+    const bool keys = warp == 4;
+    const __half* src = keys ? static_cast<const __half*>(kv.k_src_fp16) +
+                                   static_cast<int64_t>(tok) * kv.k_row_stride
+                             : static_cast<const __half*>(kv.v_src_fp16) +
+                                   static_cast<int64_t>(tok) * kv.v_row_stride;
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+    const int64_t row = slot();
+    if (row >= 0) {
+      dsa_store_kv_d256<kCodec>(raw, lane, row, keys ? kv.k_cache : kv.v_cache,
+                                keys ? kv.k_scales : kv.v_scales,
+                                kv.fp8_amax_floor);
+    }
+    return;
+  }
+
+  const int32_t grp = warp - 6, d0 = (grp << 6) + (lane << 1);
+  const __half* bias = static_cast<const __half*>(p.k_norm_bias_fp16);
+  const float2 x =
+      dsa_load_half2_safe(static_cast<const __half*>(p.k_raw_fp16) +
+                          static_cast<int64_t>(tok) * 128 + d0);
+  const float2 w = dsa_load_half2_safe(
+      static_cast<const __half*>(p.k_norm_weight_fp16) + d0);
+  const float2 b = bias != nullptr ? dsa_load_half2_safe(bias + d0)
+                                   : make_float2(0.0f, 0.0f);
+  if (grp == 0 && lane < p.idx_heads) {
+    const int64_t h = static_cast<int64_t>(tok) * p.idx_heads + lane;
+    p.q_weights_out_fp32[h] =
+        __half2float(
+            __ldg(static_cast<const __half*>(p.weights_raw_fp16) + h)) *
+        p.weights_scale;
+  }
+  const int64_t row = slot();
+  if (row >= 0) {
+    dsa_store_index_key(x, w, b, grp, lane, p.norm_eps, row,
+                        static_cast<int8_t*>(p.k_cache_i8), p.k_scales_fp32,
+                        smem, [] {
+                          asm volatile("bar.sync 1, 64;" ::: "memory");
+                        });
+  }
+}
+
+bool dsa_aligned16(std::initializer_list<const void*> all) {
+  for (const void* p : all) {
+    if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 15u) != 0u)
+      return false;
+  }
+  return true;
+}
+
+// Whether the one launch serves these calls; what it does not serve goes
+// through the calls themselves, which also say what is wrong with their
+// arguments.
+bool dsa_round_prep_takes(const OnecatLayerNormDesc& n,
+                          const OnecatDcpMqaKvWriteDesc& kv,
+                          const OnecatDsaIndexerPrepDesc& p, const void* q,
+                          int32_t q_dim) {
+  const int32_t rows = n.num_tokens;
+  const bool scaled = kv.kv_codec == ONECAT_KV_FP8_E4M3 ||
+                      kv.kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD;
+  return rows > 0 && rows <= onecat::comm::kTopkDirectMaxRows &&
+         kv.num_tokens == rows && p.num_tokens == rows &&
+         dsa_aligned16({n.input, n.weight, n.output, q, kv.k_src_fp16,
+                        kv.v_src_fp16, kv.k_cache, kv.v_cache}) &&
+         (reinterpret_cast<uintptr_t>(n.bias) & 15u) == 0u &&
+         n.hidden_size > 0 && n.hidden_size <= 4096 &&
+         (n.hidden_size & 7) == 0 && n.eps >= 0.0f && std::isfinite(n.eps) &&
+         q_dim > 0 && q_dim <= onecat::comm::kDirectQueryNumbers &&
+         (q_dim & 7) == 0 &&
+         (kv.kv_codec == ONECAT_KV_FP16 ||
+          (scaled && kv.k_scales != nullptr && kv.v_scales != nullptr)) &&
+         kv.num_kv_heads == 1 && kv.head_dim == 256 && kv.k_row_stride >= 256 &&
+         (kv.k_row_stride & 7) == 0 && kv.v_row_stride >= 256 &&
+         (kv.v_row_stride & 7) == 0 && kv.fp8_amax_floor >= 0.0f &&
+         std::isfinite(kv.fp8_amax_floor) && kv.block_table != nullptr &&
+         kv.token_to_seq != nullptr && kv.positions != nullptr &&
+         kv.max_blocks_per_seq > 0 && kv.block_size > 0 &&
+         p.k_raw_fp16 != nullptr && p.k_norm_weight_fp16 != nullptr &&
+         p.weights_raw_fp16 != nullptr && p.q_weights_out_fp32 != nullptr &&
+         p.k_cache_i8 != nullptr && p.k_scales_fp32 != nullptr &&
+         p.idx_heads > 0 && p.idx_heads <= 32 && p.norm_eps >= 0.0f &&
+         std::isfinite(p.norm_eps) && p.block_table == kv.block_table &&
+         p.token_to_seq == kv.token_to_seq && p.positions == kv.positions &&
+         p.max_blocks_per_seq == kv.max_blocks_per_seq &&
+         p.block_size == kv.block_size && p.dcp_size == kv.dcp_size &&
+         p.dcp_rank == kv.dcp_rank &&
+         p.virtual_dummy_block == kv.virtual_dummy_block &&
+         p.phys_dummy_block == kv.phys_dummy_block;
 }
 
 }  // namespace
@@ -826,6 +1018,54 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
           "(supported: FP16, FP8_E4M3, INT8_PER_TOKEN_HEAD)");
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+OnecatStatus onecat_attn_dsa_round_prep(
+    OnecatComm comm, const OnecatLayerNormDesc* norm, const OnecatDcpMqaKvWriteDesc* kv,
+    const OnecatDsaIndexerPrepDesc* index, const void* q, int32_t q_dim, const void** gathered,
+    OnecatStream stream) {
+  if (comm == nullptr || norm == nullptr || kv == nullptr || index == nullptr || q == nullptr ||
+      gathered == nullptr) {
+    onecat::detail::set_last_error("onecat_attn_dsa_round_prep: null argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *gathered = nullptr;
+  onecat::comm::DirectPeers peers{};
+  if (!dsa_round_prep_takes(*norm, *kv, *index, q, q_dim) ||
+      !onecat::comm::direct_peers_of(comm, &peers) ||
+      kv->dcp_size != comm->world_size || kv->dcp_rank != comm->rank) {
+    return ONECAT_OK;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_attn_dsa_round_prep");
+  }
+  DsaRoundPrep a{*norm,
+                 *kv,
+                 *index,
+                 static_cast<const uint4*>(q),
+                 {},
+                 q_dim / 8,
+                 dsa_pow2_shift(kv->dcp_size)};
+  const int64_t part = static_cast<int64_t>(norm->num_tokens) * a.q_pieces;
+  for (int r = 0; r < onecat::comm::kTopkDirectRanks; ++r) {
+    a.to[r] = peers.buf[r] + onecat::comm::kDirectQueriesAt + peers.rank * part;
+  }
+  const dim3 grid(static_cast<uint32_t>(norm->num_tokens), 2u);
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  if (kv->kv_codec == ONECAT_KV_FP16) {
+    dsa_round_prep_kernel<ONECAT_KV_FP16><<<grid, 256, 0, cs>>>(a);
+  } else if (kv->kv_codec == ONECAT_KV_FP8_E4M3) {
+    dsa_round_prep_kernel<ONECAT_KV_FP8_E4M3><<<grid, 256, 0, cs>>>(a);
+  } else {
+    dsa_round_prep_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
+        <<<grid, 256, 0, cs>>>(a);
+  }
+  const OnecatStatus st = check_kernel_launch("onecat_attn_dsa_round_prep");
+  if (st == ONECAT_OK) *gathered = peers.mine + onecat::comm::kDirectQueriesAt;
+  return st;
 }
 
 }  // extern "C"

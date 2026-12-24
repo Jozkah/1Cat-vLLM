@@ -394,6 +394,17 @@ typedef struct OnecatDcpMqaKvWriteDesc {
 OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
                                      OnecatStream stream);
 
+// The three calls above and the all-gather of the rows' attention queries `q` ([num_tokens, q_dim]
+// FP16) in one launch, for the few rows of a decode round on a direct group of four GPUs.
+// `*gathered` is then where every rank's queries will be ([4, num_tokens, q_dim] FP16). Nothing in
+// this launch waits for them: they are complete behind the next launch of the stream that waits for
+// every rank (onecat_attn_mla_index_topk_direct), and they stay until all ranks have met again after
+// their last use. `*gathered` is null if nothing was launched.
+OnecatStatus onecat_attn_dsa_round_prep(
+    OnecatComm comm, const OnecatLayerNormDesc* norm, const OnecatDcpMqaKvWriteDesc* kv,
+    const OnecatDsaIndexerPrepDesc* index, const void* q, int32_t q_dim, const void** gathered,
+    OnecatStream stream);
+
 // ---- Indexer Head-64 Interleaved RoPE + 128-pt Orthonormal Hadamard Prep ----
 // Fused Q (head-64 interleave RoPE + 128-pt Hadamard) + K (FP32 LayerNorm -> FP16
 // -> head-64 interleave RoPE -> 128-pt Hadamard -> per-64-group INT8 DCP write) +

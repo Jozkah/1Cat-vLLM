@@ -315,6 +315,17 @@ pub fn attn_mla_index_topk_local_pruned(
 /// From this many rows on, [`attn_mla_index_topk_global`] takes three launches instead of one.
 const MIN_SHARED_TOPK_ROWS: i32 = 65;
 
+/// Whether [`attn_mla_index_topk_global`] takes `rows` rows of `topk` tokens in one launch.
+pub fn has_mla_index_topk_direct(
+    comm: Option<&Comm>,
+    ranks: usize,
+    rows: usize,
+    topk: i32,
+) -> bool {
+    let four = |c: &Comm| c.world_size() == 4 && c.has_nvlink_p2p();
+    ranks == 4 && rows < MIN_SHARED_TOPK_ROWS as usize && topk % 32 == 0 && comm.is_some_and(four)
+}
+
 /// Global top-k of scores sharded over `ranks`, into `desc.out_topk_i32`. The ranks agree on the cut
 /// by histograms and each lists its own tokens: in one launch for the few rows of a decode round, in
 /// three for many. Where neither fits they exchange their candidates and merge them, and every rank
@@ -358,7 +369,7 @@ pub fn attn_mla_index_topk_global(
         }
         return Ok(());
     }
-    if ranks == 4 && comm.world_size() == 4 && desc.topk % 32 == 0 && comm.has_nvlink_p2p() {
+    if has_mla_index_topk_direct(Some(comm), ranks, rows, desc.topk) {
         check(unsafe { ffi::onecat_attn_mla_index_topk_direct(comm.raw(), desc, stream) })?;
         return Ok(());
     }
@@ -519,6 +530,26 @@ pub fn dsa_indexer_prep_int8(desc: &OnecatDsaIndexerPrepDesc, stream: OnecatStre
 pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
     Ok(())
+}
+
+/// [`layernorm_fp16`], [`dcp_mqa_kv_write`], [`dsa_indexer_prep_int8`] and the all-gather of the
+/// rows' attention queries `(q, numbers a row)` in one launch, for the few rows of a decode round.
+/// Returns where every rank's queries will be: they are complete behind the
+/// [`attn_mla_index_topk_direct`] that must follow. `None` if nothing was launched.
+pub fn attn_dsa_round_prep(
+    comm: &Comm,
+    norm: &OnecatLayerNormDesc,
+    kv: &OnecatDcpMqaKvWriteDesc,
+    index: &OnecatDsaIndexerPrepDesc,
+    (q, q_dim): (DevicePtr, i32),
+    stream: OnecatStream,
+) -> Result<Option<DevicePtr>> {
+    let mut all = std::ptr::null();
+    let q = q.as_ptr();
+    check(unsafe {
+        ffi::onecat_attn_dsa_round_prep(comm.raw(), norm, kv, index, q, q_dim, &mut all, stream)
+    })?;
+    Ok((!all.is_null()).then(|| DevicePtr::from_raw(all)))
 }
 
 #[inline]

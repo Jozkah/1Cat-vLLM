@@ -6,6 +6,7 @@
 mod buffers;
 mod decode_rows;
 mod dsa;
+mod dsa_attn;
 mod layers;
 mod moe;
 mod mtp;

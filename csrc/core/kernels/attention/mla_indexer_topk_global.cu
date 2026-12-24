@@ -69,10 +69,9 @@ OnecatStatus onecat_attn_mla_index_topk_direct(
     onecat::detail::set_last_error("onecat_attn_mla_index_topk_direct: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const onecat::comm::P2PGroup* group = comm->p2p_group.get();
   constexpr int kRanks = onecat::comm::kTopkDirectRanks;
-  if (comm->world_size != kRanks || group == nullptr ||
-      group->topk_direct_state[comm->rank] == nullptr) {
+  IdxDirectPeers peers{};
+  if (!onecat::comm::direct_peers_of(comm, &peers)) {
     onecat::detail::set_last_error("onecat_attn_mla_index_topk_direct: no direct four-GPU group");
     return ONECAT_ERR_UNSUPPORTED;
   }
@@ -81,12 +80,6 @@ OnecatStatus onecat_attn_mla_index_topk_direct(
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_index_topk_direct");
   }
-  IdxDirectPeers peers{};
-  peers.tbl = group->dev_tables[comm->rank];
-  for (int r = 0; r < kRanks; ++r) peers.buf[r] = group->topk_direct_buf[r];
-  peers.mine = peers.buf[comm->rank];
-  peers.state = group->topk_direct_state[comm->rank];
-  peers.rank = comm->rank;
   const int splits = std::min(kDirectMaxSplits, kDirectMaxBlocks / desc->num_rows);
   const dim3 grid(static_cast<unsigned int>(splits), static_cast<unsigned int>(desc->num_rows));
   mla_index_topk_direct_kernel<kRanks><<<grid, 256u, 0, onecat::detail::unwrap_stream(stream)>>>(
