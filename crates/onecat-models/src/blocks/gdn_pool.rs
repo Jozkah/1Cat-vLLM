@@ -450,8 +450,16 @@ impl HybridGdnPool {
         self.zero_slots_shared(log_slots, stream)
     }
 
-    fn copy_slot_d2d(&self, src_s: usize, dst_s: usize, stream: OnecatStream) -> Result<()> {
-        (0..self.layers.len()).try_for_each(|li| self.copy_layer_slot(li, src_s, dst_s, stream))
+    /// Copies the state of all layers between physical `(src, dst)` slots, in one launch.
+    fn copy_slots(&self, slots: &[(usize, usize)], stream: OnecatStream) -> Result<()> {
+        let of_layer = |gl: &GdnLayerStorage| {
+            [
+                (DeviceMutPtr::from_buf(&gl.conv_state), self.conv_slot_bytes),
+                (DeviceMutPtr::from_buf(&gl.ssm_state), self.ssm_slot_bytes),
+            ]
+        };
+        let arrays: Vec<_> = self.layers.iter().flat_map(of_layer).collect();
+        ops_mem::copy_slots_async(&arrays, slots, stream)
     }
 
     /// Copies one layer's state between two physical slots.
@@ -515,10 +523,7 @@ impl HybridGdnPool {
                 phys_pairs.push((src_phys as usize, dst_phys as usize));
             }
         }
-        for (src_s, dst_s) in phys_pairs {
-            self.copy_slot_d2d(src_s, dst_s, stream)?;
-        }
-        Ok(())
+        self.copy_slots(&phys_pairs, stream)
     }
 
     /// Main-path thread-safe prefix restore (reclaims abandoned verify round first).
@@ -551,10 +556,7 @@ impl HybridGdnPool {
             .iter()
             .map(|&(src, dst)| self.snapshot_slots(src, dst))
             .collect::<Result<Vec<_>>>()?;
-        for (src_s, dst_s) in slots {
-            self.copy_slot_d2d(src_s, dst_s, stream)?;
-        }
-        Ok(())
+        self.copy_slots(&slots, stream)
     }
 
     /// Physical `(src, dst)` slots of a snapshot of active slot `src_active_log` into `dst_prefix`.

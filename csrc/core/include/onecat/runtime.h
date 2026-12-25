@@ -53,6 +53,15 @@ OnecatStatus onecat_memcpy_d2h_async(void* dst_host, const void* src_dev,
                                      size_t nbytes, OnecatStream stream);
 OnecatStatus onecat_memcpy_d2d_async(void* dst_dev, const void* src_dev,
                                      size_t nbytes, OnecatStream stream);
+// arrays[i] has a slot of slot_bytes[i] bytes for every sequence: copies slot
+// src_slots[s] to dst_slots[s] in all of them, in one launch where the slots are
+// whole 16-byte words. No slot may be written twice, or written and read.
+OnecatStatus onecat_copy_slots_async(void* const* arrays,
+                                     const size_t* slot_bytes,
+                                     int32_t num_arrays,
+                                     const int32_t* src_slots,
+                                     const int32_t* dst_slots,
+                                     int32_t num_slots, OnecatStream stream);
 OnecatStatus onecat_memset_async(void* dst_dev, int32_t value, size_t nbytes,
                                  OnecatStream stream);
 

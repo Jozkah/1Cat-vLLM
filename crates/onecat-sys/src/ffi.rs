@@ -6341,6 +6341,15 @@ crate::onecat_ffi_dispatch! {
         nbytes: usize,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_copy_slots_async(
+        arrays: *const *mut c_void,
+        slot_bytes: *const usize,
+        num_arrays: i32,
+        src_slots: *const i32,
+        dst_slots: *const i32,
+        num_slots: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_memset_async(
         dst_dev: *mut c_void,
         value: i32,

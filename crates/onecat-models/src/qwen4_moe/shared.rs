@@ -463,37 +463,27 @@ impl Qwen4Shared {
             if dst_active_log < 0 || (dst_active_log as usize) >= self.gdn_pool.usable_slots {
                 bail!("qwen4 restore_gdn_states: invalid dst_active_log {dst_active_log}");
             }
-            let src_s = src_prefix as usize;
-            let dst_log_s = dst_active_log as usize;
-            for ring in &self.qsa_raw_k_rings {
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(ring, dst_log_s * self.qsa_ring_slot_bytes),
-                    DevicePtr::from_buf_offset(ring, src_s * self.qsa_ring_slot_bytes),
-                    self.qsa_ring_slot_bytes,
-                    stream,
-                )?;
-            }
-            if let Some(ref mtp) = self.mtp {
-                for ring in &mtp.qsa_raw_k_rings {
-                    ops_mem::memcpy_d2d_async(
-                        DeviceMutPtr::from_buf_offset(ring, dst_log_s * self.qsa_ring_slot_bytes),
-                        DevicePtr::from_buf_offset(ring, src_s * self.qsa_ring_slot_bytes),
-                        self.qsa_ring_slot_bytes,
-                        stream,
-                    )?;
-                }
-            }
-            if let Some(ref ple) = self.ple {
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&ple.conv_state, dst_log_s * ple.conv_slot_bytes),
-                    DevicePtr::from_buf_offset(&ple.conv_state, src_s * ple.conv_slot_bytes),
-                    ple.conv_slot_bytes,
-                    stream,
-                )?;
-                ple.copy_ctx(src_s, dst_log_s);
-            }
         }
-        Ok(())
+        self.copy_ring_slots(copies, stream)
+    }
+
+    /// Copies what a sequence keeps outside the GDN pool (rings of raw keys, the state of the per-layer
+    /// embeddings) between logical `(src, dst)` slots, in one launch.
+    fn copy_ring_slots(&self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        let mtp_rings = self.mtp.iter().flat_map(|mtp| &mtp.qsa_raw_k_rings);
+        let rings = self.qsa_raw_k_rings.iter().chain(mtp_rings);
+        let mut arrays: Vec<_> = rings
+            .map(|ring| (DeviceMutPtr::from_buf(ring), self.qsa_ring_slot_bytes))
+            .collect();
+        let slots: Vec<_> = copies
+            .iter()
+            .map(|&(src, dst)| (src as usize, dst as usize))
+            .collect();
+        if let Some(ref ple) = self.ple {
+            arrays.push((DeviceMutPtr::from_buf(&ple.conv_state), ple.conv_slot_bytes));
+            slots.iter().for_each(|&(src, dst)| ple.copy_ctx(src, dst));
+        }
+        ops_mem::copy_slots_async(&arrays, &slots, stream)
     }
 
     /// Thread-safe prefix-snapshot save of ALL Qwen4 recurrent states from
@@ -520,37 +510,8 @@ impl Qwen4Shared {
             if src_active_log < 0 || (src_active_log as usize) >= self.gdn_pool.usable_slots {
                 bail!("qwen4 save_gdn_states: invalid src_active_log {src_active_log}");
             }
-            let src_log_s = src_active_log as usize;
-            let dst_s = dst_prefix as usize;
-            for ring in &self.qsa_raw_k_rings {
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(ring, dst_s * self.qsa_ring_slot_bytes),
-                    DevicePtr::from_buf_offset(ring, src_log_s * self.qsa_ring_slot_bytes),
-                    self.qsa_ring_slot_bytes,
-                    stream,
-                )?;
-            }
-            if let Some(ref mtp) = self.mtp {
-                for ring in &mtp.qsa_raw_k_rings {
-                    ops_mem::memcpy_d2d_async(
-                        DeviceMutPtr::from_buf_offset(ring, dst_s * self.qsa_ring_slot_bytes),
-                        DevicePtr::from_buf_offset(ring, src_log_s * self.qsa_ring_slot_bytes),
-                        self.qsa_ring_slot_bytes,
-                        stream,
-                    )?;
-                }
-            }
-            if let Some(ref ple) = self.ple {
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&ple.conv_state, dst_s * ple.conv_slot_bytes),
-                    DevicePtr::from_buf_offset(&ple.conv_state, src_log_s * ple.conv_slot_bytes),
-                    ple.conv_slot_bytes,
-                    stream,
-                )?;
-                ple.copy_ctx(src_log_s, dst_s);
-            }
         }
-        Ok(())
+        self.copy_ring_slots(copies, stream)
     }
 }
 

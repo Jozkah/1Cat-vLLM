@@ -444,6 +444,33 @@ pub fn memcpy_d2d_async(
     Ok(())
 }
 
+/// Copies slot `src` to slot `dst` for every pair of `slots`, in each of `arrays`, which are given with
+/// the bytes of a slot. One launch does what takes [`memcpy_d2d_async`] a command for each array. No
+/// slot may be written twice, or written and read.
+pub fn copy_slots_async(
+    arrays: &[(DeviceMutPtr, usize)],
+    slots: &[(usize, usize)],
+    stream: OnecatStream,
+) -> Result<()> {
+    if arrays.is_empty() || slots.is_empty() {
+        return Ok(());
+    }
+    let (ptrs, bytes): (Vec<_>, Vec<_>) = arrays.iter().map(|(p, n)| (p.as_mut_ptr(), *n)).unzip();
+    let (src, dst): (Vec<_>, Vec<_>) = slots.iter().map(|&(s, d)| (s as i32, d as i32)).unzip();
+    check(unsafe {
+        ffi::onecat_copy_slots_async(
+            ptrs.as_ptr(),
+            bytes.as_ptr(),
+            ptrs.len() as i32,
+            src.as_ptr(),
+            dst.as_ptr(),
+            src.len() as i32,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn memcpy_h2d_slice_async<T: Copy>(
     dst: DeviceMutPtr,
