@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use onecat_models::DraftTopKDist;
+use onecat_models::{CheckedRows, DraftTopKDist};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
 use onecat_ops::{
@@ -48,46 +48,6 @@ pub(in crate::engine) type SpecRejectionOutput =
 /// shortlist and rows, same seeds) unless a request can't use lists at all.
 pub(in crate::engine) type SpecVerdict = (SpecRejectionOutput, bool);
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::engine) fn execute_sparse_spec_rejection(
-    sess: &Session,
-    rank: usize,
-    world_size: usize,
-    comm: Option<&Comm>,
-    logits_ptr: *const c_void,
-    sharded: bool,
-    sb: &SamplerBuffers,
-    draft_tokens: &[i32],
-    draft_dist: Option<&DraftTopKDist>,
-    sampling: &[SamplingParams],
-    penalty_csr: Option<&PenaltyHistoryCsr>,
-    num_seqs: i32,
-    verify_k: i32,
-    vocab_size: i32,
-    seq_seeds: &[u64],
-    stream: OnecatStream,
-) -> Result<SpecVerdict> {
-    execute_sparse_spec_rejection_masked(
-        sess,
-        rank,
-        world_size,
-        comm,
-        logits_ptr,
-        sharded,
-        sb,
-        draft_tokens,
-        draft_dist,
-        sampling,
-        penalty_csr,
-        &[],
-        num_seqs,
-        verify_k,
-        vocab_size,
-        seq_seeds,
-        stream,
-    )
-}
-
 /// Apply penalties and per-row grammar masks before drawing target tokens.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
@@ -105,12 +65,18 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     token_masks: &[Option<(Arc<dyn TokenMaskProvider>, String)>],
     num_seqs: i32,
     verify_k: i32,
+    checked: &CheckedRows,
     vocab_size: i32,
     seq_seeds: &[u64],
     stream: OnecatStream,
 ) -> Result<SpecVerdict> {
     validate_seeds(sampling, seq_seeds, num_seqs as usize)?;
-    let total_rows = (num_seqs as usize) * (verify_k as usize);
+    let total_rows = checked.rows();
+    // Penalties, masks and the draw on the GPU go by `[sequence][verify_k]`.
+    let every_row = total_rows == (num_seqs as usize) * (verify_k as usize);
+    if !every_row && (draft_dist.is_none() || penalty_csr.is_some() || !token_masks.is_empty()) {
+        bail!("spec rejection: a round that left rows out needs plain requests and drawn drafts");
+    }
     if total_rows == 0 {
         return Ok(((Vec::new(), Vec::new(), None), false));
     }
@@ -153,8 +119,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         sharded,
         sb,
         sampling,
-        total_rows as i32,
-        verify_k,
+        checked,
         local_vocab,
         vocab_offset,
         draft_dist.is_some(),
@@ -261,7 +226,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
                 sampling,
                 seq_seeds,
                 if sharded { world_size } else { 1 },
-                n_seqs,
+                checked,
                 vk,
                 want_logprobs && rank == 0,
                 max_top_lp,

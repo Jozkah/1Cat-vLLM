@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use onecat_models::DraftTopKDist;
+use onecat_models::{CheckedRows, DraftTopKDist};
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo};
 
@@ -643,7 +643,8 @@ pub(super) enum Verdict {
 }
 
 /// Draws the verdict from the lists `packed_host` and, for the rows in `full_rows` or without lists,
-/// from the logits in `uncovered_f16`. A row behind a refused draft is never read.
+/// from the logits in `uncovered_f16`. A row behind a refused draft is never read. The tokens lie at
+/// `[sequence][vk]`, whichever rows a sequence had.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_leviathan_batch(
     packed_host: &[f32],
@@ -654,22 +655,23 @@ pub(super) fn eval_leviathan_batch(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
     num_shards: usize,
-    n_seqs: usize,
+    rows: &CheckedRows,
     vk: usize,
     want_logprobs: bool,
     max_top_lp: usize,
 ) -> Verdict {
-    let total_rows = n_seqs * vk;
+    let n_seqs = rows.sequences();
     let k = vk.saturating_sub(1);
     let mut counts = vec![1i32; n_seqs];
-    let mut out_tokens = vec![0i32; total_rows];
-    let mut lp_out = want_logprobs.then(|| vec![None; total_rows]);
+    let mut out_tokens = vec![0i32; n_seqs * vk];
+    let mut lp_out = want_logprobs.then(|| vec![None; n_seqs * vk]);
     let mut needs = Vec::new();
     for s in 0..n_seqs {
         let sp = &sampling[s];
         let top_lp_n = sp.top_logprobs.min(max_top_lp);
-        for j in 0..vk {
-            let row = s * vk + j;
+        let checked = rows.of(s).len() - 1;
+        for (j, row) in rows.of(s).enumerate() {
+            let at = s * vk + j;
             let target = if packed_host.is_empty() || is_row_uncovered(full_rows, row) {
                 let Some(row_f16) = uncovered_f16.get(&row) else {
                     needs.push(row);
@@ -677,16 +679,16 @@ pub(super) fn eval_leviathan_batch(
                 };
                 target_dist_from_full_vocab_fp16(row_f16, sp, sp.logprobs, top_lp_n)
             } else {
-                target_dist_from_shortlist(packed_host, num_shards, total_rows, row, sp, top_lp_n)
+                target_dist_from_shortlist(packed_host, num_shards, rows.rows(), row, sp, top_lp_n)
             };
             let rseed = row_seed_at(sp, seq_seeds[s], j);
-            if j < k {
+            if j < checked {
                 let (q_ids, q_probs) = draft_q_slice(q_dist, s, k, j);
                 let (acc, tok) =
                     leviathan_step(&target, draft_tokens[s * k + j], q_ids, q_probs, sp, rseed);
-                out_tokens[row] = tok;
+                out_tokens[at] = tok;
                 if let Some(ref mut lps) = lp_out {
-                    lps[row] = token_logprob_info(&target, tok, sp);
+                    lps[at] = token_logprob_info(&target, tok, sp);
                 }
                 if !acc {
                     counts[s] = (j + 1) as i32;
@@ -694,11 +696,11 @@ pub(super) fn eval_leviathan_batch(
                 }
             } else {
                 let tok = sample_bonus_token(&target, rseed);
-                out_tokens[row] = tok;
+                out_tokens[at] = tok;
                 if let Some(ref mut lps) = lp_out {
-                    lps[row] = token_logprob_info(&target, tok, sp);
+                    lps[at] = token_logprob_info(&target, tok, sp);
                 }
-                counts[s] = vk as i32;
+                counts[s] = (j + 1) as i32;
             }
         }
     }

@@ -14,6 +14,7 @@ pub mod dp_coordinator;
 pub mod dp_policy;
 mod dp_step_builder;
 mod dp_tiering;
+mod draft_cut;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -314,6 +315,8 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    /// The family's rounds with a number of drafts for each sequence ([`onecat_plan::DraftCut`]).
+    pub(super) draft_cuts: &'static [onecat_plan::DraftCut],
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -398,6 +401,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            draft_cuts: &[],
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -441,6 +445,7 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self.draft_cuts = caps.draft_cuts;
         self
     }
 

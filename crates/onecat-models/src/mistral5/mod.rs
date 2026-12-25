@@ -4,6 +4,7 @@
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 mod buffers;
+mod checked_rows;
 mod decode_rows;
 mod dsa;
 mod embed;

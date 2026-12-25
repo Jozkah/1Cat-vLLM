@@ -883,12 +883,14 @@ impl ContinuousScheduler {
             <= self.kv_pool.free_blocks()
     }
 
-    fn draft_width(&mut self, rows: &[usize]) -> Option<usize> {
+    /// How many drafts a round of `rows` makes, and the least chance at which it checks one, 0 for all.
+    fn draft_width(&mut self, rows: &[usize]) -> Option<(usize, f32)> {
         if rows.is_empty() || rows.len() > self.mtp_max_batch {
             return None;
         }
         let allowed = self.adaptive_spec.allowed_ks_for_rows(rows.len())?;
         let dynamic = self.dynamic_spec_enabled();
+        let mut cut = None;
         let width = if dynamic {
             let ids: Vec<_> = rows.iter().map(|&i| self.running[i].req.id).collect();
             let context = rows
@@ -913,7 +915,11 @@ impl ContinuousScheduler {
                     !m.is_unconstrained_for_next(prefix, max_k + 1)
                 })
             });
-            if any_active_mask {
+            cut = self.draft_cut(rows, any_active_mask);
+            cut = cut.filter(|(drafts, _)| allowed.contains(drafts));
+            if let Some((drafts, _)) = cut {
+                drafts
+            } else if any_active_mask {
                 self.adaptive_spec.active_k_for_batch_in(&ids, &allowed)
             } else if all_greedy {
                 self.adaptive_spec.deterministic_width_in(&ids, &allowed)
@@ -943,8 +949,11 @@ impl ContinuousScheduler {
         } else {
             vec![width]
         };
-        candidates.into_iter().find(|&k| {
-            if k == 0 || self.free_gdn_slots.len() < rows.len() * (k + 1) {
+        let picks = |k: usize| cut.is_some_and(|(drafts, _)| drafts == k);
+        let fits = candidates.into_iter().find(|&k| {
+            // A round that picks its drafts makes do with two rows a sequence.
+            let slots = if picks(k) { 2 } else { k + 1 };
+            if k == 0 || self.free_gdn_slots.len() < rows.len() * slots {
                 return false;
             }
             let mut available = self.kv_pool.free_blocks();
@@ -960,7 +969,9 @@ impl ContinuousScheduler {
                 available -= need;
             }
             true
-        })
+        })?;
+        let least = cut.filter(|_| picks(fits));
+        Some((fits, least.map_or(0.0, |(_, least)| least)))
     }
 
     pub(super) fn next_decode(&mut self) -> Option<ScheduledWork> {
@@ -984,8 +995,8 @@ impl ContinuousScheduler {
                 .build_decode_step(&ordinary)
                 .map(ScheduledWork::Standard);
         }
-        if let Some(k) = self.draft_width(&draft)
-            && let Some(round) = self.build_mtp_round(&draft, k)
+        if let Some((k, least_chance)) = self.draft_width(&draft)
+            && let Some(round) = self.build_mtp_round(&draft, k, least_chance)
         {
             tracing::debug!(
                 target: "onecat_engine::spec_round",

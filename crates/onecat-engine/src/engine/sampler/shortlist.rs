@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 
 use anyhow::{Result, bail};
+use onecat_models::CheckedRows;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatLocalTopkDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, stream_sync};
@@ -208,18 +209,16 @@ pub(super) struct GatheredShortlist {
 fn uncovered_rows(
     packed: &[f32],
     sampling: &[SamplingParams],
-    rows_per_seq: usize,
+    rows: &CheckedRows,
     room: usize,
 ) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
-    let rows = sampling.len() * rows_per_seq;
     for (seq, p) in sampling.iter().enumerate() {
         if shortlist(p) != Shortlist::CheckNucleus {
             continue;
         }
-        let start = seq * rows_per_seq;
-        for row in start..start + rows_per_seq {
-            if covers_nucleus(packed, rows, row, p, room) {
+        for row in rows.of(seq) {
+            if covers_nucleus(packed, rows.rows(), row, p, room) {
                 continue;
             }
             if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
@@ -241,19 +240,17 @@ pub(super) fn try_gather_shortlist(
     sharded: bool,
     sb: &SamplerBuffers,
     sampling: &[SamplingParams],
-    num_rows: i32,
-    rows_per_seq: i32,
+    rows: &CheckedRows,
     local_vocab: i32,
     vocab_offset: i32,
     force_host_copy: bool,
     stream: OnecatStream,
 ) -> Result<Option<GatheredShortlist>> {
-    if rows_per_seq <= 0
-        || sampling.len().checked_mul(rows_per_seq as usize) != Some(num_rows as usize)
-    {
+    if sampling.len() != rows.sequences() {
         bail!("invalid shortlist row dimensions");
     }
-    if num_rows as usize > sb.max_rows
+    let num_rows = rows.rows();
+    if num_rows > sb.max_rows
         || sampling.len() > sb.max_batch
         || sampling.iter().any(|p| shortlist(p) == Shortlist::Full)
     {
@@ -270,9 +267,9 @@ pub(super) fn try_gather_shortlist(
                 .map_err(|_| anyhow::anyhow!("SamplerBuffers h_shortlist lock poisoned"))?;
             let slot = h.temp_slot;
             h.temp_slot ^= 1;
-            let dst = &mut h.temps[slot][..sampling.len()];
-            for (d, p) in dst.iter_mut().zip(sampling) {
-                *d = p.temperature;
+            let dst = &mut h.temps[slot][..num_rows];
+            for (d, seq) in dst.iter_mut().zip(rows.owners()) {
+                *d = sampling[seq].temperature;
             }
             sb.d_temperatures.copy_from_host_slice(dst, stream)?;
         }
@@ -280,11 +277,11 @@ pub(super) fn try_gather_shortlist(
             logits: logits_ptr,
             temperatures: sb.d_temperatures.as_ptr() as *const f32,
             out_packed: sb.d_local_packed.as_mut_ptr() as *mut u32,
-            num_rows,
+            num_rows: num_rows as i32,
             local_vocab_size: local_vocab,
             vocab_offset,
             k: SPARSE_TOPK_K as i32,
-            rows_per_seq,
+            rows_per_seq: 1,
             logits_fp32: false,
             ..OnecatLocalTopkDesc::default()
         };
@@ -300,7 +297,7 @@ pub(super) fn try_gather_shortlist(
             c,
             DevicePtr::from_buf(&sb.d_local_packed),
             DeviceMutPtr::from_buf(d_gather),
-            (num_rows as usize) * SPARSE_TOPK_PACK_STRIDE,
+            num_rows * SPARSE_TOPK_PACK_STRIDE,
             OnecatDtype::ONECAT_DTYPE_INT32,
             stream,
         )?;
@@ -318,8 +315,7 @@ pub(super) fn try_gather_shortlist(
     let need_host = (sharded || rank == 0) && (check_nucleus || force_host_copy);
     if need_host {
         let ranks = if sharded { world_size } else { 1 };
-        let rows = num_rows as usize;
-        let n_packed = ranks * rows * SPARSE_TOPK_PACK_STRIDE;
+        let n_packed = ranks * num_rows * SPARSE_TOPK_PACK_STRIDE;
         let mut h = sb
             .h_shortlist
             .lock()
@@ -334,8 +330,8 @@ pub(super) fn try_gather_shortlist(
         if check_nucleus {
             // The host merges all that the shards list, and reads an open row whole if it comes to it.
             let room = if force_host_copy { ranks } else { 1 } * SPARSE_TOPK_K;
-            uncovered = uncovered_rows(host, sampling, rows_per_seq as usize, room);
-            if !force_host_copy && uncovered.first() == Some(&(0..rows)) {
+            uncovered = uncovered_rows(host, sampling, rows, room);
+            if !force_host_copy && uncovered.first() == Some(&(0..num_rows)) {
                 return Ok(None);
             }
         }
@@ -592,7 +588,7 @@ mod tests {
         }
         let sampling = [p.clone(), p.clone(), bounded, p];
         assert_eq!(
-            uncovered_rows(&packed, &sampling, 3, SPARSE_TOPK_K),
+            uncovered_rows(&packed, &sampling, &CheckedRows::every(4, 3), SPARSE_TOPK_K),
             [0..1, 2..4, 5..6, 9..10, 11..12]
         );
     }

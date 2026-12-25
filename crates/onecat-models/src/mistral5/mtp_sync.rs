@@ -13,10 +13,11 @@ use onecat_ops::{
 };
 
 use crate::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    MtpRoundInput, MtpSyncInput, spec_graph_key,
+    CheckedRows, MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE,
+    MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, spec_graph_key,
 };
 
+use super::checked_rows::{Drafted, rows_worth_checking};
 use super::decode_rows::{VERIFY_ROWS_MAX_TOKENS, decode_rows_fit, forward_decode_rows};
 use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
@@ -71,7 +72,63 @@ fn round_meta_offsets(eff_b: usize, k: usize) -> RoundMetaOffsets {
     }
 }
 
+/// Marks the drafts that a round did not check: no word.
+fn leave_out(drafts: &mut [i32], checked: &CheckedRows, k: usize) {
+    for (s, drafts) in drafts.chunks_exact_mut(k).enumerate() {
+        drafts[checked.of(s).len() - 1..].fill(-1);
+    }
+}
+
 impl Mistral5Rank {
+    /// The rows of a round that are worth checking, once its drafts are on their way to the host.
+    /// `None`: all of them.
+    fn worth_checking(
+        &mut self,
+        round: &MtpRoundInput,
+        eff_b: usize,
+        k: usize,
+    ) -> Result<Option<CheckedRows>> {
+        let mtp = self.mtp_mut()?;
+        mtp.draft_d2h_done_ev.sync()?;
+        let b = round.num_seqs as usize;
+        let sure = mtp.sampled.sureness(b, eff_b, k);
+        let rows = rows_worth_checking(&sure, k, round);
+        Ok(Some(rows).filter(|rows| rows.rows() < b * (k + 1)))
+    }
+
+    /// The drafts of a greedy round that left some out, and the model's words at `[sequence][k + 1]`.
+    /// Every rank waits for them: each syncs the draft layer by its own word.
+    fn greedy_words(
+        &mut self,
+        checked: CheckedRows,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.spec_timer.mark_after_verify(stream)?;
+        let mtp = self.mtp_mut()?;
+        let (n_drafts, first) = (checked.sequences() * k, mtp.draft_out_cap);
+        let last = first + checked.rows();
+        ensure!(last <= mtp.h_round_out.len(), "h_round_out overflow");
+        let mut drafts = mtp.h_round_out[..n_drafts].to_vec();
+        ops_mem::memcpy_d2h_slice_async(
+            &mut mtp.h_round_out[first..last],
+            DevicePtr::from_buf_offset(&mtp.d_round_out, first * 4),
+            stream,
+        )?;
+        mtp.verify_done_ev.record(stream)?;
+        mtp.verify_done_ev.sync()?;
+        mtp.draft_d2h_inflight = false;
+        leave_out(&mut drafts, &checked, k);
+        let words = &mtp.h_round_out[first..last];
+        let mut verify = vec![0; checked.sequences() * (k + 1)];
+        for (s, verify) in verify.chunks_exact_mut(k + 1).enumerate() {
+            let of = checked.of(s);
+            verify[..of.len()].copy_from_slice(&words[of]);
+        }
+        mtp.checked = Some(checked);
+        Ok((drafts, verify))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fill_dummy_round_meta_tail(
         mtp: &mut Mistral5MtpState,
@@ -177,6 +234,7 @@ impl Mistral5Rank {
             }
             mtp.sync_launched_in_round = false;
             mtp.last_draft_dist = None;
+            mtp.checked = None;
             let cap = mtp.h_round_meta.len();
             ensure!(off.total_len + 3 <= cap, "h_round_meta overflow");
             for (b, &phys_in_b) in phys_in.iter().enumerate().take(actual_b) {
@@ -230,11 +288,16 @@ impl Mistral5Rank {
         }
 
         let dst_stride = self.step_io.max_blocks_per_seq_cap as i32;
-        let sampled = round.materialize_logits
-            && round.draft_sampling.iter().any(|s| s.temperature > 0.0)
-            && self.can_sample_draft(eff_b);
+        // A greedy round draws its drafts too if it has to know how sure the drafter was of them.
+        let cuts = round.least_chance > 0.0 && k > 1;
+        let warm = round.draft_sampling.iter().any(|s| s.temperature > 0.0);
+        let sampled = (cuts || round.materialize_logits && warm) && self.can_sample_draft(eff_b);
+        let cuts = cuts && sampled;
         if sampled {
-            let specs = round.draft_sampling.get(..actual_b);
+            let specs = match round.draft_sampling.as_slice() {
+                [] => Some(&[][..]),
+                specs => specs.get(..actual_b),
+            };
             let specs =
                 specs.ok_or_else(|| anyhow::anyhow!("draft_sampling shorter than batch"))?;
             self.mtp_mut()?.sampled.upload(specs, stream)?;
@@ -273,7 +336,7 @@ impl Mistral5Rank {
         // Overlap non-greedy draft token (and distribution) D2H on `copy_stream` with the 7.5 ms
         // Target Verify pass so sampling starts without a blocking `stream_sync` before rejection.
         let n_drafts = actual_b * k;
-        if round.materialize_logits {
+        if round.materialize_logits || cuts {
             let copy_stream = sess.copy_stream();
             let overlap = !copy_stream.is_null() && copy_stream != stream;
             let d2h_stream = if overlap { copy_stream } else { stream };
@@ -295,7 +358,24 @@ impl Mistral5Rank {
             mtp.draft_d2h_inflight = true;
         }
 
-        if use_graph {
+        let checked = if cuts {
+            self.worth_checking(round, eff_b, k)?
+        } else {
+            None
+        };
+        if let Some(checked) = &checked {
+            let drafts = self.mtp_ref()?.h_round_out[..n_drafts].to_vec();
+            let drafted = Drafted {
+                round,
+                drafts: &drafts,
+                state_slots_out: &phys_out,
+                k,
+                places: eff_b,
+                max_kv_len: verify_max_kv,
+                max_blocks_per_seq: dst_stride,
+            };
+            self.check_rows(sess, comm, checked, &drafted, stream)?;
+        } else if use_graph {
             graph_cache.launch(
                 spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k),
                 stream,
@@ -306,8 +386,9 @@ impl Mistral5Rank {
 
         let d_hid = DevicePtr::from_buf(&self.scratch.d_hidden);
         let draft_out_cap = self.mtp_ref()?.draft_out_cap;
+        let rows = checked.as_ref().map_or(actual_verify, CheckedRows::rows);
         if round.materialize_logits {
-            let rows = actual_verify as i32;
+            let rows = rows as i32;
             let hidden = self.shared.ctx.hidden_size;
             if decode_rows_fit(rows, hidden, VERIFY_ROWS_MAX_TOKENS)
                 && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
@@ -333,17 +414,24 @@ impl Mistral5Rank {
             let mtp = self.mtp_mut()?;
             mtp.draft_d2h_done_ev.sync()?;
             mtp.draft_d2h_inflight = false;
-            let drafts = mtp.h_round_out[..n_drafts].to_vec();
+            let mut drafts = mtp.h_round_out[..n_drafts].to_vec();
             if sampled {
                 let dist = mtp.sampled.distribution(&drafts, actual_b, eff_b, k);
                 mtp.last_draft_dist = Some(dist);
+            }
+            if let Some(checked) = checked {
+                leave_out(&mut drafts, &checked, k);
+                mtp.checked = Some(checked);
             }
             return Ok((drafts, Vec::new()));
         }
 
         let ver_out =
             DeviceMutPtr::from_buf_offset(&self.mtp_ref()?.d_round_out, draft_out_cap * 4);
-        self.run_mtp_lm_head_argmax(sess, comm, d_hid, actual_verify as i32, ver_out, stream)?;
+        self.run_mtp_lm_head_argmax(sess, comm, d_hid, rows as i32, ver_out, stream)?;
+        if let Some(checked) = checked {
+            return self.greedy_words(checked, k, stream);
+        }
 
         // Overlapped in-round MTP_SYNC_GRAPH + single pinned D2H on copy_stream (eliminates
         // post-verify IPC stall & lets non-zero TP ranks stay 100% asynchronous).

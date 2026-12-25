@@ -36,7 +36,7 @@ pub use accel::{
 pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
-pub use capabilities::ModelCapabilities;
+pub use capabilities::{DraftCut, ModelCapabilities};
 pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };

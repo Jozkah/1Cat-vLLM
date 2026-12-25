@@ -489,6 +489,7 @@ fn alloc_mtp_state(
         last_t2s_key: None,
         sampled: SampledDraft::alloc(sess, mb, steps, tp, stream)?,
         last_draft_dist: None,
+        checked: None,
     })
 }
 

@@ -465,6 +465,7 @@ pub(super) fn dispatch_work(
                 materialize_logits: scheduled_mtp.round.materialize_logits,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
                 draft_sampling,
+                least_chance: scheduled_mtp.round.least_chance,
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,

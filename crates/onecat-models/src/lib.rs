@@ -47,8 +47,9 @@ pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
-    DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
-    MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,
+    CheckedRows, DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary,
+    MtpRoundInput, MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput,
+    VisionStepInput,
 };
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
@@ -464,6 +465,12 @@ pub trait ModelRunner: Send {
     /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
     /// stochastic `execute_mtp_round` call (if any) for exact Leviathan rejection sampling.
     fn take_last_draft_dist(&mut self) -> Option<DraftTopKDist> {
+        None
+    }
+
+    /// Which rows the last round checked, once, if it had a choice and left some out: its logits
+    /// have these rows then, and every draft that was left out is -1.
+    fn take_checked_rows(&mut self) -> Option<CheckedRows> {
         None
     }
 

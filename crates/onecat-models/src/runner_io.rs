@@ -124,7 +124,8 @@ pub struct MtpRoundInput {
     pub max_kv_len: i32,
     /// Committed input GDN state slot per sequence (`[num_seqs]`).
     pub state_slots: Vec<i32>,
-    /// Row-major `[num_seqs, K + 1]` candidate output GDN state slots per verify token.
+    /// Row-major `[num_seqs, K + 1]` candidate output GDN state slots per verify token. -1 in a round that
+    /// picks its drafts ([`Self::least_chance`]): that draft can't be checked.
     pub out_state_slots: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`[num_seqs]`).
     pub mtp_seq_slots: Vec<i32>,
@@ -137,6 +138,57 @@ pub struct MtpRoundInput {
     /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
     /// Empty for pure-greedy rounds (zero overhead).
     pub draft_sampling: Vec<DraftSamplingSpec>,
+    /// A draft is checked only if it is taken with a higher chance than this, by what the drafter knew
+    /// before it drew the word, and every one before it too. 0: all of them. A model without the choice
+    /// checks all; one with it tells which ([`crate::ModelRunner::take_checked_rows`]).
+    pub least_chance: f32,
+}
+
+/// The rows of a round that the target worked out, sequence after sequence: a sequence's last word,
+/// then as many of its drafts as were worth it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedRows {
+    /// The first row of every sequence, and the end of the last one.
+    first: Vec<usize>,
+}
+
+impl CheckedRows {
+    /// `drafts[s]` drafts of sequence `s`.
+    pub fn of_drafts(drafts: impl IntoIterator<Item = usize>) -> Self {
+        let mut first = vec![0];
+        let mut end = 0;
+        for checked in drafts {
+            end += checked + 1;
+            first.push(end);
+        }
+        Self { first }
+    }
+
+    /// `rows` rows of each of `sequences`.
+    pub fn every(sequences: usize, rows: usize) -> Self {
+        Self {
+            first: (0..=sequences).map(|s| s * rows).collect(),
+        }
+    }
+
+    pub fn sequences(&self) -> usize {
+        self.first.len() - 1
+    }
+
+    /// All rows of the round.
+    pub fn rows(&self) -> usize {
+        self.first[self.sequences()]
+    }
+
+    /// Those of one sequence.
+    pub fn of(&self, sequence: usize) -> std::ops::Range<usize> {
+        self.first[sequence]..self.first[sequence + 1]
+    }
+
+    /// The sequence of every row.
+    pub fn owners(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.sequences()).flat_map(|s| std::iter::repeat_n(s, self.of(s).len()))
+    }
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
@@ -208,4 +260,19 @@ pub struct GraphCaptureDims {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub max_blocks_per_seq: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CheckedRows;
+
+    #[test]
+    fn the_rows_of_a_round_lie_sequence_after_sequence() {
+        let rows = CheckedRows::of_drafts([3, 0, 1]);
+        assert_eq!((rows.sequences(), rows.rows()), (3, 7));
+        assert_eq!([0, 1, 2].map(|s| rows.of(s)), [0..4, 4..5, 5..7]);
+        assert!(rows.owners().eq([0, 0, 0, 0, 1, 2, 2]));
+        assert_eq!(CheckedRows::every(2, 3), CheckedRows::of_drafts([2, 2]));
+        assert_eq!(CheckedRows::every(0, 3).rows(), 0);
+    }
 }

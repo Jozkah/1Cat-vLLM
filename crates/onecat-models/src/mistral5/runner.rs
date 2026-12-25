@@ -458,6 +458,10 @@ impl ModelRunner for Mistral5Rank {
         Ok(())
     }
 
+    fn take_checked_rows(&mut self) -> Option<crate::CheckedRows> {
+        self.mtp.as_mut().and_then(|m| m.checked.take())
+    }
+
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
         self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
     }

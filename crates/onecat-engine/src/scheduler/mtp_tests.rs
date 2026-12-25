@@ -13,7 +13,7 @@ use crate::request::{
     CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenLogprobInfo,
 };
 
-fn dummy_tokenizer() -> Tokenizer {
+pub(super) fn dummy_tokenizer() -> Tokenizer {
     let entries: Vec<String> = (0..128u32).map(|i| format!("\"t{i}\":{i}")).collect();
     let json = format!(
         r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
@@ -22,7 +22,7 @@ fn dummy_tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.as_bytes()).unwrap()
 }
 
-fn make_req(
+pub(super) fn make_req(
     id: u64,
     prompt: Vec<i32>,
     max_tokens: usize,

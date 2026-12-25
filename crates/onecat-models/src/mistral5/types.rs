@@ -17,8 +17,7 @@ use crate::blocks::{
     UnifiedLmHead, VocabParallelEmbed,
 };
 use crate::blocks::{SplitSave, SplitSavePlan};
-use crate::{DraftTopKDist, LinearWeight};
-
+use crate::{CheckedRows, DraftTopKDist, LinearWeight};
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
@@ -409,6 +408,8 @@ pub(super) struct Mistral5MtpState {
     /// Buffers & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
     pub(super) sampled: SampledDraft,
     pub(super) last_draft_dist: Option<DraftTopKDist>,
+    /// The rows that the last round checked if it left some out.
+    pub(super) checked: Option<CheckedRows>,
 }
 
 impl Mistral5MtpState {

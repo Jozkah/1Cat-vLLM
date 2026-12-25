@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{CheckedRows, ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -18,9 +18,7 @@ use crate::request::TokenLogprobInfo;
 
 use super::host_kv_slab::SharedHostKvRegistry;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
-use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
-};
+use super::sampler::{execute_sparse_spec_rejection_masked, sample_standard_step};
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
@@ -31,8 +29,8 @@ use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
-    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_in_round,
-    sync_tiered_kv_lockstep,
+    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_greedy_in_round,
+    sync_in_round, sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -465,7 +463,12 @@ fn execute_rank_mtp_round(
         effective_bucket,
         stream,
     )?;
+    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
+    let left_out = st.runner.take_checked_rows();
     if dispatch.all_pure_greedy {
+        if left_out.is_some() {
+            sync_greedy_in_round(ctx, st, dispatch, &drafts, &verify, stream)?;
+        }
         let gpu_timing = super::telemetry::finish_rank_spec_timing(
             want_timing,
             st.runner.as_mut(),
@@ -483,47 +486,27 @@ fn execute_rank_mtp_round(
     }
     let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
-    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let verdict = if dispatch.token_masks.is_empty() {
-        execute_sparse_spec_rejection(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    } else {
-        execute_sparse_spec_rejection_masked(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            &dispatch.token_masks,
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    };
+    let checked = left_out.unwrap_or_else(|| CheckedRows::every(n_seqs as usize, k1 as usize));
+    let verdict = execute_sparse_spec_rejection_masked(
+        &ctx.sess,
+        ctx.rank,
+        ctx.world_size,
+        ctx.comm.as_ref(),
+        logits,
+        sharded,
+        &st.sampler_bufs,
+        &drafts,
+        draft_dist.as_ref(),
+        &dispatch.sampling,
+        dispatch.penalty_csr.as_deref(),
+        &dispatch.token_masks,
+        n_seqs,
+        k1,
+        &checked,
+        vocab_size,
+        &dispatch.seeds,
+        stream,
+    )?;
     sync_in_round(ctx, st, dispatch, &verdict, stream)?;
     let ((counts, accepted_tokens, logprobs), _) = verdict;
     let gpu_timing = super::telemetry::finish_rank_spec_timing(

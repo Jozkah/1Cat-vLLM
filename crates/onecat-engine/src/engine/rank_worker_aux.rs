@@ -488,6 +488,32 @@ pub(super) fn sync_in_round(
         .launch_mtp_sync_in_round(&ctx.sess, comm, &st.graph_cache, &sync, stream)
 }
 
+/// The draft layer's pass over a greedy round that left drafts out, by this rank's own look at what
+/// the model said to the others.
+pub(super) fn sync_greedy_in_round(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    dispatch: &MtpRoundDispatch,
+    drafts: &[i32],
+    words: &[i32],
+    stream: OnecatStream,
+) -> Result<()> {
+    let k = dispatch.round.mtp_steps as usize;
+    let right = |(drafts, words): (&[i32], &[i32])| {
+        let same = drafts.iter().zip(words).take_while(|(d, w)| d == w);
+        1 + same.count() as i32
+    };
+    let counts: Vec<i32> = drafts
+        .chunks_exact(k)
+        .zip(words.chunks_exact(k + 1))
+        .map(right)
+        .collect();
+    let sync = in_round_sync(&dispatch.round, dispatch.bucket, &counts, words);
+    let comm = ctx.comm.as_ref();
+    st.runner
+        .launch_mtp_sync_in_round(&ctx.sess, comm, &st.graph_cache, &sync, stream)
+}
+
 /// What `Scheduler::commit_mtp_round_*` hands back after this verdict, for a round whose sequences all
 /// go on. A sequence that ends here has its slot written once more, as after a greedy round.
 fn in_round_sync(
@@ -575,6 +601,7 @@ mod tests {
             materialize_logits: true,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            least_chance: 0.0,
         };
         // Stopped at the first draft, at the second, and not at all.
         let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];

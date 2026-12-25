@@ -15,6 +15,7 @@ use crate::request::{
 use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
+use super::draft_cut::checked_drafts;
 use super::{
     ContinuousScheduler, PenaltyHistoryCsr, ScheduledMtpRound, ScheduledSeqMeta, ScheduledStep,
     StepCommitStats,
@@ -62,10 +63,17 @@ impl ContinuousScheduler {
         self.kv_pool.recycle_block_table(buf);
     }
 
+    /// Takes back what [`Self::build_mtp_round`] gave the rows of a round. -1: a row went without.
+    fn return_round_slots(&mut self, slots: &[i32]) {
+        let given = slots.iter().copied().filter(|&slot| slot >= 0);
+        self.free_gdn_slots.extend(given);
+    }
+
     pub(super) fn build_mtp_round(
         &mut self,
         rows: &[usize],
         k: usize,
+        least_chance: f32,
     ) -> Option<ScheduledMtpRound> {
         let num_seqs = rows.len();
         let k1 = k + 1;
@@ -86,6 +94,12 @@ impl ContinuousScheduler {
         let mut all_pure_greedy = true;
         let mut any_penalties = false;
 
+        // A round that picks its drafts may have fewer slots than rows. Behind a sequence's first two
+        // they go round as long as there are some, and a draft without one is not checked.
+        let mut spare = match least_chance > 0.0 {
+            true => self.free_gdn_slots.len().saturating_sub(2 * num_seqs),
+            false => usize::MAX,
+        };
         for (row_i, &idx) in rows.iter().enumerate() {
             let seq_id = self.running[idx].req.id;
             let base_len = self.running[idx].kv_len;
@@ -94,19 +108,20 @@ impl ContinuousScheduler {
                 .ensure_slots_into(seq_id, base_len, k1, &mut verify_slot_mapping)
                 .is_err()
             {
-                for s in out_state_slots {
-                    self.free_gdn_slots.push_back(s);
-                }
+                self.return_round_slots(&out_state_slots);
                 return None;
             }
             if !self.kv_pool.last_evicted_hashes().is_empty() {
                 self.sync_hybrid_evictions();
             }
-            for _ in 0..k1 {
+            for row in 0..k1 {
+                if row > 1 && spare == 0 {
+                    out_state_slots.push(-1);
+                    continue;
+                }
+                spare -= usize::from(row > 1);
                 let Some(slot) = self.free_gdn_slots.pop_front() else {
-                    for s in out_state_slots {
-                        self.free_gdn_slots.push_back(s);
-                    }
+                    self.return_round_slots(&out_state_slots);
                     return None;
                 };
                 out_state_slots.push(slot);
@@ -253,6 +268,7 @@ impl ContinuousScheduler {
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
                 draft_sampling: Vec::new(),
+                least_chance,
             },
             seq_ids,
             old_gdn_slots,
@@ -923,10 +939,8 @@ impl ContinuousScheduler {
                 .iter()
                 .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
-                for &slot in cand_slice {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
-                }
+                self.return_round_slots(cand_slice);
+                stats.freed_gdn_slots = true;
                 continue;
             };
 
@@ -953,13 +967,19 @@ impl ContinuousScheduler {
 
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
-                self.adaptive_spec.observe_round(seq_id, j, k);
+                // The drafts that a round picks to check say nothing about the ones it leaves out.
+                let checked = if scheduled.round.least_chance > 0.0 {
+                    checked_drafts(&drafts[i * k..(i + 1) * k])
+                } else {
+                    self.adaptive_spec.observe_round(seq_id, j, k);
+                    k
+                };
                 stats.mtp_rounds += 1;
-                stats.mtp_draft_proposed += k;
+                stats.mtp_draft_proposed += checked;
                 stats.mtp_draft_accepted += j;
                 stats.mtp_verified_tokens += j + 1;
                 if let Some(detok) = self.detok_states.get_mut(&seq_id) {
-                    detok.record_spec_round(k, j);
+                    detok.record_spec_round(checked, j);
                 }
 
                 for t in 0..=j {
@@ -1020,7 +1040,7 @@ impl ContinuousScheduler {
                 scheduled.all_pure_greedy,
             );
             for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j && Some(slot) != held_src {
+                if t != j && Some(slot) != held_src && slot >= 0 {
                     self.free_gdn_slots.push_back(slot);
                     stats.freed_gdn_slots = true;
                 }
@@ -1130,10 +1150,8 @@ impl ContinuousScheduler {
                 .iter()
                 .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
-                for &slot in cand_slice {
-                    self.free_gdn_slots.push_back(slot);
-                    stats.freed_gdn_slots = true;
-                }
+                self.return_round_slots(cand_slice);
+                stats.freed_gdn_slots = true;
                 continue;
             };
 
@@ -1160,13 +1178,19 @@ impl ContinuousScheduler {
 
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
-                self.adaptive_spec.observe_round(seq_id, j, k);
+                // The drafts that a round picks to check say nothing about the ones it leaves out.
+                let checked = if scheduled.round.least_chance > 0.0 {
+                    checked_drafts(&drafts[i * k..(i + 1) * k])
+                } else {
+                    self.adaptive_spec.observe_round(seq_id, j, k);
+                    k
+                };
                 stats.mtp_rounds += 1;
-                stats.mtp_draft_proposed += k;
+                stats.mtp_draft_proposed += checked;
                 stats.mtp_draft_accepted += j;
                 stats.mtp_verified_tokens += j + 1;
                 if let Some(detok) = self.detok_states.get_mut(&seq_id) {
-                    detok.record_spec_round(k, j);
+                    detok.record_spec_round(checked, j);
                 }
 
                 for t in 0..=j {
@@ -1227,7 +1251,7 @@ impl ContinuousScheduler {
                 scheduled.all_pure_greedy,
             );
             for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j && Some(slot) != held_src {
+                if t != j && Some(slot) != held_src && slot >= 0 {
                     self.free_gdn_slots.push_back(slot);
                     stats.freed_gdn_slots = true;
                 }

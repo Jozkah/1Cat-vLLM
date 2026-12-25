@@ -166,6 +166,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             materialize_logits: false,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            least_chance: 0.0,
         },
         bucket: Some(1),
         sampling: Vec::new(),

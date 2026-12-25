@@ -24,8 +24,10 @@ use crate::{DraftSamplingSpec, DraftTopKDist};
 use super::spec_stochastic::{DRAFT_SEED_DOMAIN, DRAFT_STEP_MIX, can_run_stochastic_qpn8};
 use super::{STOCHASTIC_DRAFT_MAX_ROWS, STOCHASTIC_DRAFT_TOPK, UnifiedLmHead};
 
-/// 32-bit words of one row's candidates: 32 scores (or probabilities) and 32 token ids.
+/// 32-bit words of one row's candidates on a rank: 32 scores and 32 token ids.
 const ROW_WORDS: usize = 2 * STOCHASTIC_DRAFT_TOPK;
+/// Of one row's best words of all ranks: 32 token ids, probabilities and scores.
+const DIST_WORDS: usize = 3 * STOCHASTIC_DRAFT_TOPK;
 
 /// Buffers of a draft drawn on the GPU, allocated once: the recorded graph holds their addresses.
 pub struct SampledDraft {
@@ -37,7 +39,7 @@ pub struct SampledDraft {
     /// `[rows, 32]` scores then `[rows, 32]` ids of this rank, and the same of every rank.
     d_local: DeviceBuffer,
     d_gathered: DeviceBuffer,
-    /// Per step `[eff_b, 32]` token ids then `[eff_b, 32]` probabilities.
+    /// Per step `[eff_b, 32]` token ids, then as many probabilities and scores.
     d_dist: DeviceBuffer,
     h_dist: PinnedBuf<u32>,
 }
@@ -54,7 +56,7 @@ impl SampledDraft {
         let (params, local, dist) = (
             (2 * steps + 4) * rows,
             rows * ROW_WORDS,
-            steps * rows * ROW_WORDS,
+            steps * rows * DIST_WORDS,
         );
         Ok(Self {
             rows,
@@ -154,7 +156,8 @@ impl SampledDraft {
         let knob = |i: usize| {
             DevicePtr::from_buf_offset(&self.d_params, (2 * self.steps + i) * self.rows * 4)
         };
-        let dist = step * 2 * half * 4;
+        let dist =
+            |part: usize| DeviceMutPtr::from_buf_offset(&self.d_dist, (3 * step + part) * half * 4);
         ops_spec::tp_merge_topk_and_sample(
             &OnecatTpMergeSampleDesc {
                 gathered_vals: DevicePtr::from_buf(gathered).as_typed_ptr::<f32>(),
@@ -168,10 +171,9 @@ impl SampledDraft {
                 top_ks: knob(2).as_typed_ptr::<i32>(),
                 min_ps: knob(3).as_typed_ptr::<f32>(),
                 out_token_ids: out_tok.as_typed_mut_ptr::<i32>(),
-                out_merged_ids: DeviceMutPtr::from_buf_offset(&self.d_dist, dist)
-                    .as_typed_mut_ptr::<i32>(),
-                out_merged_probs: DeviceMutPtr::from_buf_offset(&self.d_dist, dist + half * 4)
-                    .as_typed_mut_ptr::<f32>(),
+                out_merged_ids: dist(0).as_typed_mut_ptr::<i32>(),
+                out_merged_probs: dist(1).as_typed_mut_ptr::<f32>(),
+                out_merged_vals: dist(2).as_typed_mut_ptr::<f32>(),
                 tp_size: tp as i32,
                 num_rows: eff_b as i32,
                 k: STOCHASTIC_DRAFT_TOPK as i32,
@@ -183,7 +185,7 @@ impl SampledDraft {
 
     /// Starts copying the distributions of `k` drawn steps of `eff_b` rows to the host.
     pub fn download(&mut self, eff_b: usize, k: usize, stream: OnecatStream) -> Result<()> {
-        let words = k * eff_b * ROW_WORDS;
+        let words = k * eff_b * DIST_WORDS;
         ensure!(words <= self.h_dist.len(), "draft distribution overflow");
         ops_mem::memcpy_d2h_slice_async(
             &mut self.h_dist[..words],
@@ -201,6 +203,12 @@ impl SampledDraft {
         k: usize,
     ) -> DraftTopKDist {
         read_distribution(&self.h_dist, drafts, actual_b, eff_b, k)
+    }
+
+    /// How sure the drafter was of the likeliest word of every draft, `[sequence][step]`, from what
+    /// [`Self::download`] copied, once that copy is done.
+    pub fn sureness(&self, actual_b: usize, eff_b: usize, k: usize) -> Vec<f32> {
+        sureness(&self.h_dist, actual_b, eff_b, k)
     }
 }
 
@@ -227,7 +235,27 @@ fn fill_params(out: &mut [u32], specs: &[DraftSamplingSpec], rows: usize, steps:
     }
 }
 
-/// Reorders `[step][eff_b][ids 32 | probs 32]` into the `[seq][step][32]` rows of [`DraftTopKDist`].
+/// How sure the drafter was of its likeliest word, `[sequence][step]`: that word's chance at temperature
+/// 1 among the best words of `[step][ids | probs | scores][eff_b][32]`. It follows from what the draft
+/// came to before the word was drawn.
+fn sureness(raw: &[u32], actual_b: usize, eff_b: usize, k: usize) -> Vec<f32> {
+    let top = STOCHASTIC_DRAFT_TOPK;
+    let of = |b: usize, step: usize| {
+        let scores = ((3 * step + 2) * eff_b + b) * top;
+        let scores = raw[scores..scores + top].iter().map(|&v| f32::from_bits(v));
+        let scores = scores.filter(|v| v.is_finite());
+        let best = scores.clone().fold(f32::NEG_INFINITY, f32::max);
+        scores.map(|v| (v - best).exp()).sum::<f32>().recip()
+    };
+    let drafts = (0..actual_b).flat_map(|b| (0..k).map(move |step| (b, step)));
+    drafts
+        .map(|(b, step)| of(b, step))
+        .map(|sure| if sure.is_finite() { sure } else { 0.0 })
+        .collect()
+}
+
+/// Reorders `[step][ids | probs | scores][eff_b][32]` into the `[seq][step][32]` rows of
+/// [`DraftTopKDist`].
 fn read_distribution(
     raw: &[u32],
     drafts: &[i32],
@@ -244,7 +272,7 @@ fn read_distribution(
     };
     for b in 0..actual_b {
         for step in 0..k {
-            let ids = (step * 2 * eff_b + b) * top;
+            let ids = (step * 3 * eff_b + b) * top;
             let probs = ids + eff_b * top;
             let row = (b * k + step) * top;
             let mut any = false;
@@ -303,20 +331,25 @@ mod tests {
     #[test]
     fn distribution_is_read_back_per_sequence_and_step() {
         let (actual_b, eff_b, k, top) = (2, 4, 3, STOCHASTIC_DRAFT_TOPK);
-        let mut raw = vec![0u32; k * eff_b * ROW_WORDS];
+        let mut raw = vec![0u32; k * eff_b * DIST_WORDS];
         for step in 0..k {
             for b in 0..eff_b {
-                let ids = (step * 2 * eff_b + b) * top;
+                let ids = (step * 3 * eff_b + b) * top;
                 for i in 0..top {
                     raw[ids + i] = (1000 * step + 100 * b + i) as u32;
+                    raw[ids + 2 * eff_b * top + i] = f32::NEG_INFINITY.to_bits();
                 }
+                // Three to one, then nothing: sure by 3 / 4.
+                raw[ids + 2 * eff_b * top] = (20.0 + 3f32.ln()).to_bits();
+                raw[ids + 2 * eff_b * top + 2] = 20f32.to_bits();
                 raw[ids + eff_b * top] = 0.75f32.to_bits();
                 raw[ids + eff_b * top + 2] = 0.25f32.to_bits();
             }
         }
         // Sequence 1, step 2 had no finite score.
-        let empty = (2 * 2 * eff_b + 1 + eff_b) * top;
+        let empty = (2 * 3 * eff_b + 1 + eff_b) * top;
         raw[empty..empty + top].fill(0);
+        raw[empty + eff_b * top..][..top].fill(f32::NEG_INFINITY.to_bits());
         let drafts = [0, 1000, 2002, 100, 1102, 9];
         let dist = read_distribution(&raw, &drafts, actual_b, eff_b, k);
         for b in 0..actual_b {
@@ -332,5 +365,10 @@ mod tests {
             }
         }
         assert_eq!(dist.draft_tokens, drafts);
+        let sure = sureness(&raw, actual_b, eff_b, k);
+        for (at, sure) in sure.iter().enumerate() {
+            let want = if at == 5 { 0.0 } else { 0.75 };
+            assert!((sure - want).abs() < 1e-6, "draft {at}: {sure}");
+        }
     }
 }

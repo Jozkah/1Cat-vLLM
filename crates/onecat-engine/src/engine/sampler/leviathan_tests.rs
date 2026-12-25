@@ -269,7 +269,7 @@ fn a_row_that_the_lists_leave_open_is_needed_only_if_the_draw_comes_to_it() {
             &sampling,
             &[3, 4],
             1,
-            2,
+            &CheckedRows::every(2, 3),
             3,
             false,
             0,
@@ -292,4 +292,55 @@ fn a_row_that_the_lists_leave_open_is_needed_only_if_the_draw_comes_to_it() {
     assert_eq!(needs(verdict(&[], &[1..3, 5..6])), [1, 5]);
     assert_eq!(needs(verdict(&[1], &[1..3, 5..6])), [5]);
     assert_eq!(tokens(verdict(&[1, 5], &[1..3, 5..6])), right);
+}
+
+/// The first sequence had one draft checked of three, the second all of them, the third none: the rows
+/// lie one after another, the tokens at their places in a full round.
+#[test]
+fn a_sequence_ends_with_the_last_of_its_drafts_that_was_checked() {
+    let (words, best) = (256usize, |row: usize| 10 + row);
+    let logits = |row: usize| {
+        let score = |word: usize| if word == best(row) { 20.0 } else { 0.0 };
+        (0..words)
+            .map(|w| f32_to_f16_bits(score(w)))
+            .collect::<Vec<_>>()
+    };
+    let rows = CheckedRows::of_drafts([1, 3, 0]);
+    let whole = (0..rows.rows()).map(|row| (row, logits(row))).collect();
+    let word = |row: usize| best(row) as i32;
+    let drafts = [word(0), -1, -1, word(2), word(3), 7, -1, -1, -1];
+    let q = DraftTopKDist {
+        draft_tokens: drafts.to_vec(),
+        ids: drafts.to_vec(),
+        probs: vec![1.0; drafts.len()],
+        top_k: 1,
+    };
+    let sampling = [1.0, 1.0, 0.0].map(|temperature| SamplingParams {
+        temperature,
+        min_p: 0.005,
+        top_k: -1,
+        ..SamplingParams::default()
+    });
+    let verdict = eval_leviathan_batch(
+        &[],
+        &whole,
+        &[],
+        &q,
+        &drafts,
+        &sampling,
+        &[3, 4, 5],
+        1,
+        &rows,
+        4,
+        false,
+        0,
+    );
+    let Verdict::Drawn((counts, tokens, _)) = verdict else {
+        panic!("every row is there");
+    };
+    // Its one draft was right; two were right and the third was not; no draft at all.
+    assert_eq!(counts, [2, 3, 1]);
+    assert_eq!(tokens[..2], [word(0), word(1)]);
+    assert_eq!(tokens[4..7], [word(2), word(3), word(4)]);
+    assert_eq!(tokens[8], word(6));
 }

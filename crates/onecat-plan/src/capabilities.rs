@@ -15,6 +15,29 @@ const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const GLM_LOOP_EXTRA_EOS: &[i32] = &[154_820, 154_827, 154_829];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
+/// A round of at least so many sequences makes `drafts` drafts for each and checks only those that are
+/// taken with a chance above `least`, in thousandths: about what a row takes of a round's time over
+/// what a round brings of tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftCut {
+    pub sequences: u16,
+    pub drafts: u8,
+    pub least: u16,
+}
+
+impl DraftCut {
+    pub fn least_chance(&self) -> f32 {
+        f32::from(self.least) / 1000.0
+    }
+}
+
+/// Mistral 5 Nano with its MTP layer, FP8 KV. Measured at temperature 1 with 8 to 48 sequences, up to three drafts and least chances of 0.35 to
+/// 0.55. From 0.35 to 0.45 it makes no difference.
+const MISTRAL5_CUTS: &[DraftCut] = &[DraftCut {
+    sequences: 8,
+    drafts: 2,
+    least: 450,
+}];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -52,6 +75,9 @@ pub struct ModelCapabilities {
     pub supports_l2_hicache: bool,
     /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
     pub supports_l2_state_offload: bool,
+    /// Where every sequence has a number of drafts of its own, by rising numbers of sequences. Empty: a
+    /// round has one number for all.
+    pub draft_cuts: &'static [DraftCut],
 }
 
 impl ModelFamily {
@@ -72,6 +98,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -86,6 +113,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
+                draft_cuts: &[],
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -100,6 +128,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -115,6 +144,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -129,6 +159,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -143,6 +174,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -157,6 +189,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                draft_cuts: MISTRAL5_CUTS,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -173,6 +206,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                draft_cuts: &[],
             },
         }
     }

@@ -7,7 +7,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use onecat_models::ModelRunner;
+use onecat_models::{CheckedRows, ModelRunner};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{
     self as ops_spec, OnecatPenaltyMaskDesc, OnecatTpMergeSampleDesc, SPARSE_TOPK_MAX_K,
@@ -33,9 +33,7 @@ mod tests;
 
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
-pub(in crate::engine) use self::spec::{
-    SpecVerdict, execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
-};
+pub(in crate::engine) use self::spec::{SpecVerdict, execute_sparse_spec_rejection_masked};
 pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
@@ -166,10 +164,9 @@ impl SamplerBuffers {
                 None
             })
         };
-        let batch_cap = max_batch.max(1);
         let rows_cap = max_rows.max(1);
         let h_shortlist = ShortlistHostBufs {
-            temps: [PinnedBuf::zeroed(batch_cap)?, PinnedBuf::zeroed(batch_cap)?],
+            temps: [PinnedBuf::zeroed(rows_cap)?, PinnedBuf::zeroed(rows_cap)?],
             temp_slot: 0,
             gathered_packed: PinnedBuf::zeroed(
                 world_size.max(1) * rows_cap * SPARSE_TOPK_PACK_STRIDE,
@@ -192,7 +189,7 @@ impl SamplerBuffers {
         };
         Ok(Self {
             d_out_tokens: sess.alloc_zeroed(max_batch * 4, stream)?,
-            d_temperatures: sess.alloc_zeroed(max_batch * 4, stream)?,
+            d_temperatures: sess.alloc_zeroed(rows_cap * 4, stream)?,
             d_spec_params: alloc_r0(rows_cap * 24)?,
             d_rep_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_pres_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
@@ -637,8 +634,7 @@ pub(in crate::engine) fn sample_standard_step(
         sharded,
         sb,
         sampling,
-        b,
-        1,
+        &CheckedRows::every(sampling.len(), 1),
         local_vocab,
         vocab_offset,
         false,
