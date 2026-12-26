@@ -355,9 +355,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
         return (tile_all_valid || s_valid[cur_buf * kKeys + col] != 0u) && kv >= row_lo[ri] &&
                kv < row_hi[ri];
       };
-      float alpha[4], m_now[4];
-#pragma unroll
-      for (int32_t ri = 0; ri < 4; ++ri) {
+      auto local_max = [&](int32_t ri) {
         float t = -FLT_MAX;
 #pragma unroll
         for (int32_t b = 0; b < kNB; ++b) {
@@ -373,19 +371,43 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
             }
           }
         }
-        t = row_reduce_max_8(t);
-        const bool has = kAll || t > -1e30f;
-        m_now[ri] = has ? fmaxf(m_run[ri], t * sl) : m_run[ri];
-        alpha[ri] = has ? fast_exp2(m_run[ri] - m_now[ri]) : 1.0f;
-        m_run[ri] = m_now[ri];
-        l_run[ri] *= alpha[ri];
+        return t;
+      };
+      float m_now[4];
+      constexpr bool kVote = kAll && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD;
+      bool update = true;
+      if constexpr (kVote) {
+        // INT8 scores already include sl. One uniform decision guards all row shuffles.
+        bool increased = false;
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) {
+          m_now[ri] = local_max(ri);
+          increased |= m_now[ri] > m_run[ri];
+        }
+        update = __any_sync(0xFFFFFFFFu, increased);
       }
-      const bool moved = (alpha[0] != 1.0f) || (alpha[1] != 1.0f) || (alpha[2] != 1.0f) ||
-                         (alpha[3] != 1.0f);
-      if (__any_sync(0xFFFFFFFFu, moved)) {
-        o_acc0.scale_rows(alpha[0], alpha[1]);
-        o_acc1.scale_rows(alpha[2], alpha[3]);
+      float alpha[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+      if (update) {
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) {
+          const float t = row_reduce_max_8(kVote ? m_now[ri] : local_max(ri));
+          const bool has = kAll || t > -1e30f;
+          m_now[ri] = has ? fmaxf(m_run[ri], t * sl) : m_run[ri];
+          alpha[ri] = has ? fast_exp2(m_run[ri] - m_now[ri]) : 1.0f;
+          m_run[ri] = m_now[ri];
+        }
+        const bool moved = (alpha[0] != 1.0f) || (alpha[1] != 1.0f) || (alpha[2] != 1.0f) ||
+                           (alpha[3] != 1.0f);
+        if (__any_sync(0xFFFFFFFFu, moved)) {
+          o_acc0.scale_rows(alpha[0], alpha[1]);
+          o_acc1.scale_rows(alpha[2], alpha[3]);
+        }
+      } else {
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) m_now[ri] = m_run[ri];
       }
+#pragma unroll
+      for (int32_t ri = 0; ri < 4; ++ri) l_run[ri] *= alpha[ri];
 #pragma unroll
       for (int32_t b = 0; b < kNB; ++b) {
         float2 va = make_float2(1.0f, 1.0f), vc = va;
@@ -614,6 +636,24 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
     const int32_t rest_rows = m_rows - (head << 7);
     const int32_t rest_kv = kv_tiles_of(rest_rows);
     const size_t fit = desc->workspace_bytes / (static_cast<size_t>(rest_rows) * row_bytes);
+    // For long INT8 prefixes, split every query tile if the full partials fit.
+    if (head == 0 && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD && desc->is_causal &&
+        window == 0 && desc->block_size == 16 &&
+        (desc->max_q_len == 1792 || desc->max_q_len == 2304 || desc->max_q_len == 4096) &&
+        gqa == 16 && desc->num_kv_heads == 1 && desc->max_kv_len >= 65536) {
+      // Q2304 has 288 tiles, so ten splits fill complete waves of 80 SMs.
+      const bool long_kv = desc->max_kv_len >= 131072;
+      int32_t splits = long_kv ? 5 : 2;
+      if (desc->max_q_len == 2304) {
+        splits = long_kv ? 10 : 3;
+      } else if (desc->max_q_len == 1792 && long_kv) {
+        splits = 6;
+      }
+      if (fit >= static_cast<size_t>(splits)) {
+        split_k = splits;
+        break;
+      }
+    }
     const int32_t max_sk =
         std::min(std::min(rest_kv, 40),
                  static_cast<int32_t>(std::min<size_t>(fit, 40u)));
