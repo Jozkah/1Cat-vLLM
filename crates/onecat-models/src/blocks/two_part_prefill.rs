@@ -26,6 +26,29 @@ pub const TWO_PART_MIN_ELEMS_PER_PART: usize = 131_073;
 /// latency, whereas > 1,024 tokens gain +6-13% by hiding peer-DMA behind Part B compute.
 pub const TWO_PART_MIN_TOKENS_NVLINK: i32 = 1025;
 
+/// Rows and outputs of a cuBLASLt tile on Volta, and how many of these tiles a V100 has room for.
+const TILE: i32 = 128;
+const WAVE_TILES: u32 = 160;
+
+/// Where a pass of `rows` rows is cut in two: where its dense products of `(outputs, inputs)` numbers
+/// take the fewest waves of tiles, and among such rows nearest to `middle`. A wave takes as long as
+/// it has inputs, and some 264 more to begin and to end. Neither part gets less than a third of the
+/// rows, since each has to cover the other one's exchange. Without matrices it is `middle`.
+fn cut_by_waves(rows: i32, middle: i32, matrices: &[(i32, i32)]) -> i32 {
+    let tiles = |numbers: i32| numbers.unsigned_abs().div_ceil(TILE.unsigned_abs());
+    let time = |rows: i32| -> u64 {
+        let waves = |out: i32| (tiles(rows) * tiles(out)).div_ceil(WAVE_TILES);
+        let time =
+            |&(out, k): &(i32, i32)| u64::from(waves(out)) * u64::from(k.unsigned_abs() + 264);
+        matrices.iter().map(time).sum()
+    };
+    (TILE..rows)
+        .step_by(TILE as usize)
+        .filter(|&cut| cut == middle || (3 * cut >= rows && 3 * (rows - cut) >= rows))
+        .min_by_key(|&cut| (time(cut) + time(rows - cut), (cut - middle).abs()))
+        .unwrap_or(middle)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TwoPartPolicy {
     /// Activate on PCIe transports (`PCIE_HOST_MAPPED`, `PCIE_DIRECT_P2P`) only; keep NVLink on
@@ -98,6 +121,7 @@ impl TwoPartPlan {
     /// Part A (`seq_len - b_toks`) and its full causal length (`seq_len`) in Part B so both
     /// Paged Attention KV writes and GDN recurrent states remain 100% causally exact on a single
     /// compute stream.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         transport: OnecatCommTransport,
         policy: TwoPartPolicy,
@@ -106,6 +130,7 @@ impl TwoPartPlan {
         seq_lens: &[i32],
         num_tokens: i32,
         hidden_size: i32,
+        matrices: &[(i32, i32)],
     ) -> Option<Self> {
         if !Self::should_enable(transport, policy, tp_size, num_tokens, hidden_size) {
             return None;
@@ -120,7 +145,8 @@ impl TwoPartPlan {
 
         // Align split to 128-row cuBLASLt tiles for large chunks (>= 512) or 64 rows for 256..511.
         let split_tok = if num_tokens >= 512 {
-            ((num_tokens / 2 + 63) & !127).clamp(128, num_tokens - 128)
+            let middle = ((num_tokens / 2 + 63) & !127).clamp(128, num_tokens - 128);
+            cut_by_waves(num_tokens, middle, matrices)
         } else {
             ((num_tokens / 2 + 31) & !63).clamp(64, num_tokens - 64)
         };
@@ -286,7 +312,8 @@ impl TwoPartMetaBuf {
         self.staged_eligible = true;
     }
 
-    /// Builds a `TwoPartPlan` if the staged step qualifies for the active communicator transport.
+    /// Builds a `TwoPartPlan` if the staged step qualifies for the active communicator transport. It
+    /// is cut in the middle, or where the dense products `(outputs, inputs)` in `matrices` take least.
     pub fn try_plan(
         &self,
         comm: Option<&Comm>,
@@ -294,6 +321,7 @@ impl TwoPartMetaBuf {
         tp_size: usize,
         num_tokens: i32,
         hidden_size: i32,
+        matrices: &[(i32, i32)],
     ) -> Option<TwoPartPlan> {
         if !self.staged_eligible || self.staged_num_tokens != num_tokens {
             return None;
@@ -307,6 +335,7 @@ impl TwoPartMetaBuf {
             &self.staged_seq_lens,
             num_tokens,
             hidden_size,
+            matrices,
         )
     }
 
@@ -623,6 +652,7 @@ mod tests {
             &[12288],
             4096,
             5120,
+            &[],
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.tok_offset, 0);
@@ -653,6 +683,7 @@ mod tests {
             &[700, 2500, 1000],
             3000,
             5120,
+            &[],
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.num_tokens, 1536);
@@ -680,6 +711,7 @@ mod tests {
                 &[256],
                 256,
                 1024,
+                &[],
             )
             .is_none()
         );
@@ -693,6 +725,7 @@ mod tests {
                 &[384],
                 384,
                 1024,
+                &[],
             )
             .is_some()
         );
@@ -793,5 +826,21 @@ mod tests {
             (pm2.as_mut_ptr(), bm2, tb2),
             (base.as_mut_ptr(), ws_bytes, 0)
         );
+    }
+
+    #[test]
+    fn a_pass_is_cut_where_its_products_fill_whole_waves() {
+        // Muse Glimmer 1.5 30B on four cards: q, gate, k and v; o; gate and up; down.
+        let glimmer = [(2176, 6656), (6656, 1024), (9984, 6656), (6656, 4992)];
+        assert_eq!(cut_by_waves(4096, 2048, &glimmer), 1792);
+        assert_eq!(cut_by_waves(2048, 1024, &glimmer), 1024);
+        assert_eq!(cut_by_waves(4096, 2048, &[]), 2048);
+        for rows in [1025, 1500, 2867, 3072, 4000, 8192] {
+            let cut = cut_by_waves(rows, rows / 256 * 128, &glimmer);
+            assert!(
+                cut % 128 == 0 && 3 * cut >= rows && 3 * (rows - cut) >= rows,
+                "{rows}: {cut}"
+            );
+        }
     }
 }

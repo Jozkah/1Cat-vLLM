@@ -40,7 +40,22 @@ impl StagedParts {
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
         let policy = TwoPartPolicy::PcieAndNvlink;
-        let Some(plan) = meta.try_plan(comm, policy, sh.tp_size, num_tokens, sh.hidden_size) else {
+        let l = &sh.layers[0];
+        let matrices = [
+            &l.qkvg_proj,
+            &l.o_proj,
+            &l.mlp_gate_up_proj,
+            &l.mlp_down_proj,
+        ]
+        .map(|w| (w.out_features(), w.in_features()));
+        let Some(plan) = meta.try_plan(
+            comm,
+            policy,
+            sh.tp_size,
+            num_tokens,
+            sh.hidden_size,
+            &matrices,
+        ) else {
             return Ok(None);
         };
         let meta = meta.upload_plan(&plan, stream)?;
@@ -339,6 +354,7 @@ mod tests {
             &[700, 9000, 800],
             4000,
             6656,
+            &[],
         );
         StagedParts {
             plan: plan.expect("long enough"),

@@ -49,6 +49,7 @@ impl LlamaQwenRank {
             self.tp_size,
             num_tokens,
             self.hidden_size,
+            &[],
         ) else {
             return Ok(None);
         };

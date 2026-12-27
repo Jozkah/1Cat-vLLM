@@ -46,6 +46,7 @@ impl Qwen35DenseRank {
             self.shared.tp_size,
             num_tokens,
             self.shared.hidden_size,
+            &[],
         ) else {
             return Ok(None);
         };
