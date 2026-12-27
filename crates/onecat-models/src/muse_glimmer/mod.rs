@@ -43,8 +43,13 @@ pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 const FP16_ONE_BITS: u16 = 0x3C00;
-const DFLASH2_MAX_BATCH_CAP: usize = 32;
 const DFLASH2_MAX_STEPS_CAP: usize = 7;
+
+/// The most requests a round drafts for, as for Qwen4. With more of them running, rounds with drafts
+/// and rounds without take turns.
+const fn drafted_batch_cap(total_vram_bytes: u64) -> usize {
+    if total_vram_bytes >= 24 << 30 { 64 } else { 32 }
+}
 
 pub struct MuseGlimmerRank {
     shared: Arc<MuseGlimmerShared>,
@@ -169,7 +174,8 @@ impl MuseGlimmerRank {
                 .clamp(1, dm.max_steps())
         });
         let df_max_batch = if df_steps > 0 {
-            plan.max_concurrency.clamp(1, DFLASH2_MAX_BATCH_CAP)
+            let cap = drafted_batch_cap(plan.vram.total_vram_bytes);
+            plan.max_concurrency.clamp(1, cap)
         } else {
             0
         };
@@ -738,7 +744,14 @@ fn env_usize(name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::muse_glimmer_spec_widths_for_bucket;
+    use super::{drafted_batch_cap, muse_glimmer_spec_widths_for_bucket};
+
+    #[test]
+    fn a_32_gb_card_drafts_for_64_requests_at_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(drafted_batch_cap(32 * GIB), 64);
+        assert_eq!(drafted_batch_cap(16 * GIB), 32);
+    }
 
     #[test]
     fn bucket_widths_scale_7_4_3_across_concurrency() {
