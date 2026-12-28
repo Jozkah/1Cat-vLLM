@@ -289,6 +289,84 @@ inline void async_rank_slice(size_t count, int32_t world_size, int32_t r,
   *out_len = base + (static_cast<size_t>(r) < rem ? 1u : 0u);
 }
 
+constexpr int32_t kOwnRowsThreads = 256;
+constexpr int32_t kOwnRowsBlocksPerSm = 2;
+constexpr int32_t kOwnRowsMaxVecs = 1024;  // hidden_size <= 8192
+
+// The squares are added as in nvlink_prefill_sandwich.cu and rmsnorm.cu.
+__device__ __forceinline__ float sum_sq_in_order(uint4 h) {
+  const float2 f0 = __half22float2(u32_to_half2(h.x));
+  const float2 f1 = __half22float2(u32_to_half2(h.y));
+  const float2 f2 = __half22float2(u32_to_half2(h.z));
+  const float2 f3 = __half22float2(u32_to_half2(h.w));
+  float s = fmaf(f0.x, f0.x, f0.y * f0.y);
+  s = fmaf(f1.x, f1.x, s);
+  s = fmaf(f1.y, f1.y, s);
+  s = fmaf(f2.x, f2.x, s);
+  s = fmaf(f2.y, f2.y, s);
+  s = fmaf(f3.x, f3.x, s);
+  return fmaf(f3.y, f3.y, s);
+}
+
+// The sum of a rank's own rows with the norms behind it, in place of the plain
+// sum: steps 1 and 2 of p2p_prefill_sandwich_norm_fp16_kernel, with the same
+// bits, on rows that are all in this card's memory. `part[r]` are rank r's
+// partial sums of the own rows, `out` is where these lie in the hidden buffer.
+template <int WORLD_SIZE>
+__global__
+__launch_bounds__(kOwnRowsThreads, kOwnRowsBlocksPerSm) void sandwich_norm_own_rows_kernel(
+    const uint4* __restrict__ part0, const uint4* __restrict__ part1,
+    const uint4* __restrict__ part2, const uint4* __restrict__ part3,
+    uint4* out, uint4* __restrict__ residual, const uint4* __restrict__ post_w,
+    const uint4* __restrict__ next_w, int32_t rows, int32_t hidden_size,
+    float post_eps, float next_eps, float post_bias, float next_bias) {
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
+  __shared__ uint4 s_row[kOwnRowsMaxVecs];
+  __shared__ float s_sum1[32];
+  __shared__ float s_sum2[32];
+  constexpr int kT = kOwnRowsThreads;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int vecs = hidden_size >> 3;
+  const float hd = static_cast<float>(hidden_size);
+  for (int32_t row = static_cast<int32_t>(blockIdx.x); row < rows;
+       row += static_cast<int32_t>(gridDim.x)) {
+    const size_t at = static_cast<size_t>(row) * static_cast<size_t>(vecs);
+    float sum_sq = 0.0f;
+    for (int i = tid; i < vecs; i += kT) {
+      const uint4 v0 = ld_global_cv_v4_u32(part0 + at + i);
+      const uint4 v1 = ld_global_cv_v4_u32(part1 + at + i);
+      uint4 sum;
+      if constexpr (WORLD_SIZE == 2) {
+        sum = ll_ar_sum2<true>(v0, v1);
+      } else {
+        const uint4 v2 = ld_global_cv_v4_u32(part2 + at + i);
+        const uint4 v3 = ld_global_cv_v4_u32(part3 + at + i);
+        sum = ll_ar_sum4<true>(v0, v1, v2, v3);
+      }
+      s_row[i] = sum;
+      sum_sq += sum_sq_in_order(sum);
+    }
+    const float post_rms =
+        rsqrtf(fast_block_reduce_sum(sum_sq, s_sum1) / hd + post_eps);
+    sum_sq = 0.0f;
+    for (int i = tid; i < vecs; i += kT) {
+      const uint4 update =
+          norm_scale_u4(s_row[i], __ldg(post_w + i), post_rms, post_bias);
+      const uint4 r = ll_ar_sum2<true>(update, residual[at + i]);
+      residual[at + i] = r;
+      s_row[i] = r;
+      sum_sq += sum_sq_in_order(r);
+    }
+    const float next_rms =
+        rsqrtf(fast_block_reduce_sum(sum_sq, s_sum2) / hd + next_eps);
+    for (int i = tid; i < vecs; i += kT) {
+      st_cs_v4_u32(out + at + i, norm_scale_u4(s_row[i], __ldg(next_w + i),
+                                               next_rms, next_bias));
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace
 
 struct AsyncAllReduceState {
@@ -310,6 +388,7 @@ struct AsyncAllReduceState {
   cudaEvent_t reduced_ev[kAsyncSlots][kMaxP2PRanks] = {};
   cudaEvent_t gather_ev[kAsyncSlots][kMaxP2PRanks][kMaxP2PRanks] = {};
   void* peer_recv_buf[kAsyncSlots][kMaxP2PRanks] = {};
+  void* peer_residual_out[kAsyncSlots][kMaxP2PRanks] = {};
   uint64_t peer_seq[kMaxP2PRanks] = {};
   uint64_t peer_ended[kMaxP2PRanks] = {};
   bool peer_slot_live[kAsyncSlots] = {};
@@ -680,9 +759,14 @@ OnecatStatus ensure_async_initialized(OnecatComm comm, P2PGroup& g,
   return ONECAT_OK;
 }
 
+// `norms`: the ranks share whole rows and finish their own ones with the norms
+// behind the sum, so the peers get finished rows; `residual_out` then takes all
+// ranks' finished rows of the residual, if it is given.
 OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
                             AsyncAllReduceState* st, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
+                            const OnecatCommSandwichNormDesc* norms,
+                            void* residual_out, int32_t sms,
                             cudaStream_t cu_stream, uint64_t* out_token) {
   const int32_t self = comm->rank;
   const int32_t W = g.world_size;
@@ -700,6 +784,7 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
   const uint64_t gen = ++st->peer_seq[self];
   const uint32_t slot = static_cast<uint32_t>(gen & 1u);
   st->peer_recv_buf[slot][self] = recv_buf;
+  st->peer_residual_out[slot][self] = residual_out;
 
   bool ok = (cudaEventRecord(st->peer_ready_ev[slot][self], cu_stream) ==
              cudaSuccess);
@@ -710,19 +795,28 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
   size_t r_begin[kMaxP2PRanks] = {};
   size_t r_len[kMaxP2PRanks] = {};
   size_t max_r_len = 0;
+  const size_t row_elems = norms ? static_cast<size_t>(norms->hidden_size) : 1u;
   for (int32_t r = 0; r < W; ++r) {
-    async_rank_slice(count, W, r, vec_fp16, &r_begin[r], &r_len[r]);
+    if (norms) {
+      const size_t rows = static_cast<size_t>(norms->num_tokens);
+      const size_t share = (rows + W - 1u) / W;
+      const size_t first = std::min(r * share, rows);
+      r_begin[r] = first * row_elems;
+      r_len[r] = std::min(share, rows - first) * row_elems;
+    } else {
+      async_rank_slice(count, W, r, vec_fp16, &r_begin[r], &r_len[r]);
+    }
     max_r_len = std::max(max_r_len, r_len[r]);
   }
   const size_t max_peer_bytes =
       (kStageSlotBytes / static_cast<size_t>(W - 1)) & ~size_t(15u);
-  const size_t max_sub_elems = (max_peer_bytes / elem_bytes) & ~size_t(7u);
+  const size_t stage_elems = (max_peer_bytes / elem_bytes) & ~size_t(7u);
+  const size_t max_sub_elems = stage_elems - stage_elems % row_elems;
   const size_t nchunks =
       std::max<size_t>(1u, (max_r_len + max_sub_elems - 1u) / max_sub_elems);
   const size_t peer_stride_bytes = max_peer_bytes;
   const size_t peer_stride_elems = peer_stride_bytes / elem_bytes;
   const bool prev_live = st->peer_slot_live[slot];
-
   for (size_t c = 0; c < nchunks; ++c) {
     const size_t sub_off_e = c * max_sub_elems;
     // Phase 1: Scatter own chunks of peers' slices into peers' stage_in[slot].
@@ -786,7 +880,35 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
       auto* my_dst_b = static_cast<uint8_t*>(recv_buf) + my_off_b;
       const auto* stage_b = static_cast<const uint8_t*>(g.stage_in[slot][self]);
 
-      if (vec_fp16 && my_sub_e >= 8u) {
+      if (norms) {
+        const uint4* part[4] = {};
+        for (int32_t r = 0; r < W; ++r) {
+          part[r] = reinterpret_cast<const uint4*>(
+              r == self ? my_src_b
+                        : stage_b + static_cast<size_t>(peer_slot_of(r, self)) *
+                                        peer_stride_bytes);
+        }
+        auto* residual =
+            static_cast<uint8_t*>(norms->residual_inout) + my_off_b;
+        const int32_t rows = static_cast<int32_t>(my_sub_e / row_elems);
+        const int32_t blocks = std::min(rows, kOwnRowsBlocksPerSm * sms);
+        const auto kernel = W == 4 ? &sandwich_norm_own_rows_kernel<4>
+                                   : &sandwich_norm_own_rows_kernel<2>;
+        kernel<<<blocks, kOwnRowsThreads, 0, rs>>>(
+            part[0], part[1], part[2], part[3],
+            reinterpret_cast<uint4*>(my_dst_b),
+            reinterpret_cast<uint4*>(residual),
+            static_cast<const uint4*>(norms->post_norm_weight),
+            static_cast<const uint4*>(norms->next_norm_weight), rows,
+            norms->hidden_size, norms->post_eps, norms->next_eps,
+            norms->post_gemma_style ? 1.0f : 0.0f,
+            norms->next_gemma_style ? 1.0f : 0.0f);
+        if (residual_out) {
+          ok = (cudaMemcpyAsync(static_cast<uint8_t*>(residual_out) + my_off_b,
+                                residual, my_sub_e * elem_bytes,
+                                cudaMemcpyDeviceToDevice, rs) == cudaSuccess);
+        }
+      } else if (vec_fp16 && my_sub_e >= 8u) {
         const size_t n_u4 = my_sub_e >> 3;
         const int blocks = static_cast<int>(
             std::min<size_t>((n_u4 + 255u) / 256u, 160u));
@@ -835,7 +957,7 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
             reinterpret_cast<float*>(my_dst_b), my_sub_e, peer_stride_elems,
             self, W);
       }
-      ok = (cudaGetLastError() == cudaSuccess);
+      ok = (cudaGetLastError() == cudaSuccess) && ok;
     }
     if (ok) {
       ok = (cudaEventRecord(st->reduced_ev[slot][self], rs) == cudaSuccess);
@@ -854,6 +976,15 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
                   g.device_ids[p],
                   static_cast<const uint8_t*>(recv_buf) + my_off_b,
                   comm->device_id, my_sub_e * elem_bytes, cs) == cudaSuccess);
+        if (ok && st->peer_residual_out[slot][p]) {
+          ok = (cudaMemcpyPeerAsync(
+                    static_cast<uint8_t*>(st->peer_residual_out[slot][p]) +
+                        my_off_b,
+                    g.device_ids[p],
+                    static_cast<const uint8_t*>(norms->residual_inout) +
+                        my_off_b,
+                    comm->device_id, my_sub_e * elem_bytes, cs) == cudaSuccess);
+        }
       }
       if (ok && c + 1u == nchunks) {
         ok = (cudaEventRecord(st->gather_ev[slot][self][p], cs) == cudaSuccess);
@@ -879,6 +1010,9 @@ void preload_comm_async_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, async_peer_sum_fp16_vec_kernel<4>);
   }
   (void)cudaFuncGetAttributes(&attr, async_peer_sum_fp16_scalar_kernel);
+  (void)cudaFuncGetAttributes(&attr, world_size == 2
+                                         ? &sandwich_norm_own_rows_kernel<2>
+                                         : &sandwich_norm_own_rows_kernel<4>);
   (void)cudaFuncGetAttributes(&attr, async_peer_sum_fp32_kernel);
 }
 
@@ -1004,7 +1138,7 @@ OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
 
   if (!st->host_mode) {
     return peer_dma_begin(comm, g, st, send_buf, recv_buf, count, dtype,
-                          cu_stream, out_token);
+                          nullptr, nullptr, 0, cu_stream, out_token);
   }
 
   // Host-mapped PCIe: enqueue into persistent NUMA-pinned CommWorker (< 2 us).
@@ -1026,6 +1160,56 @@ OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
   }
   *out_token = (gen << 2) | static_cast<uint64_t>(slot) | 2u;
   return ONECAT_OK;
+}
+
+OnecatStatus p2p_sandwich_norm_begin(OnecatComm comm,
+                                     const OnecatCommSandwichNormDesc* desc,
+                                     void* residual_out, OnecatStream stream,
+                                     uint64_t* out_token) {
+  static constexpr const char* kCall = "onecat_comm_sandwich_norm_begin";
+  auto& g = *comm->p2p_group;
+  const int32_t W = g.world_size;
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(desc->hidden_inout) |
+                         reinterpret_cast<uintptr_t>(desc->residual_inout) |
+                         reinterpret_cast<uintptr_t>(residual_out) |
+                         reinterpret_cast<uintptr_t>(desc->post_norm_weight) |
+                         reinterpret_cast<uintptr_t>(desc->next_norm_weight);
+  if ((comm->transport != ONECAT_COMM_TRANSPORT_NVLINK_MESH &&
+       comm->transport != ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P) ||
+      !g.has_device_comm() || g.host_mapped || (W != 2 && W != 4) ||
+      desc->recv_only || desc->k16_output != nullptr ||
+      (desc->hidden_size & 7) != 0 ||
+      (desc->hidden_size >> 3) > kOwnRowsMaxVecs || (bits & 15u) != 0u) {
+    detail::set_last_error("%s: unsupported transport, shape or alignment",
+                           kCall);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cu_stream == nullptr ||
+      cudaStreamIsCapturing(cu_stream, &cap) != cudaSuccess ||
+      cap != cudaStreamCaptureStatusNone) {
+    detail::set_last_error("%s: needs a stream of its own, not a graph", kCall);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  AsyncAllReduceState* st = nullptr;
+  if (const OnecatStatus init = ensure_async_initialized(comm, g, &st);
+      init != ONECAT_OK) {
+    return init;
+  }
+  int32_t sms = 0;
+  if (const OnecatStatus q =
+          query_onecat_stream_sm_count(comm->device_id, stream, &sms);
+      q != ONECAT_OK) {
+    return q;
+  }
+  const size_t count = static_cast<size_t>(desc->num_tokens) *
+                       static_cast<size_t>(desc->hidden_size);
+  return peer_dma_begin(comm, g, st, desc->hidden_inout, desc->hidden_inout,
+                        count, ONECAT_DTYPE_FP16, desc, residual_out,
+                        std::max(sms, 1), cu_stream, out_token);
 }
 
 OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,

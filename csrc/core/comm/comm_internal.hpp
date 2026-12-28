@@ -51,6 +51,10 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             OnecatStream stream);
 
 // Transport-agnostic async copy-engine AllReduce (comm_async.cu).
+OnecatStatus p2p_sandwich_norm_begin(OnecatComm comm,
+                                     const OnecatCommSandwichNormDesc* desc,
+                                     void* residual_out, OnecatStream stream,
+                                     uint64_t* out_token);
 OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
                                   void* recv_buf, size_t count,
                                   OnecatDtype dtype, OnecatStream stream,
