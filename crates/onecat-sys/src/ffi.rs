@@ -7314,6 +7314,10 @@ crate::onecat_ffi_dispatch! {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_plain_step_fp16(
+        desc: *const OnecatHcPlainStepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_ngram_embed_norm_rows_bf16(
         rows_bf16: *const u16,
         head_w_fp32: *const f32,
@@ -9593,6 +9597,48 @@ impl Default for OnecatNgramGateOffsetsDesc {
             num_tokens: 0,
             streams: 0,
             hidden: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatHcPlainStepDesc {
+    pub block_out_fp16: *const c_void,
+    pub out_norm_w_fp16: *const c_void,
+    pub prev_post_fp32: *const f32,
+    pub streams_fp32: *mut f32,
+    pub fn_weight_fp16: *const c_void,
+    pub scale_fp32: *const f32,
+    pub base_fp32: *const f32,
+    pub in_norm_w_fp16: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub out_post_fp32: *mut f32,
+    pub sums_fp32: *mut f32,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub norm_eps: f32,
+    pub hc_eps: f32,
+}
+
+impl Default for OnecatHcPlainStepDesc {
+    fn default() -> Self {
+        Self {
+            block_out_fp16: std::ptr::null(),
+            out_norm_w_fp16: std::ptr::null(),
+            prev_post_fp32: std::ptr::null(),
+            streams_fp32: std::ptr::null_mut(),
+            fn_weight_fp16: std::ptr::null(),
+            scale_fp32: std::ptr::null(),
+            base_fp32: std::ptr::null(),
+            in_norm_w_fp16: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            out_post_fp32: std::ptr::null_mut(),
+            sums_fp32: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            norm_eps: 0.0,
+            hc_eps: 0.0,
         }
     }
 }

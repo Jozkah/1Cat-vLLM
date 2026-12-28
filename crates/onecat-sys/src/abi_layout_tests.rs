@@ -13693,6 +13693,86 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatNgramGateOffsetsDesc, hidden),
     ),
     (
+        "OnecatHcPlainStepDesc",
+        None,
+        size_of::<ffi::OnecatHcPlainStepDesc>(),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("block_out_fp16"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, block_out_fp16),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("out_norm_w_fp16"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, out_norm_w_fp16),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("prev_post_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, prev_post_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("streams_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, streams_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("fn_weight_fp16"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, fn_weight_fp16),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("scale_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, scale_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("base_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, base_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("in_norm_w_fp16"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, in_norm_w_fp16),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, out_fp16),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("out_post_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, out_post_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("sums_fp32"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, sums_fp32),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, num_tokens),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, hidden_size),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("norm_eps"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, norm_eps),
+    ),
+    (
+        "OnecatHcPlainStepDesc",
+        Some("hc_eps"),
+        offset_of!(ffi::OnecatHcPlainStepDesc, hc_eps),
+    ),
+    (
         "OnecatMlaDcpTopkCoalDesc",
         None,
         size_of::<ffi::OnecatMlaDcpTopkCoalDesc>(),

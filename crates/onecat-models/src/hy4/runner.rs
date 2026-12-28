@@ -226,8 +226,9 @@ impl ModelRunner for Hy4Rank {
         self.shape.kv_blocks
     }
 
+    /// No state is kept beside the caches, so any number of places would do.
     fn usable_gdn_slots(&self) -> usize {
-        0
+        self.shape.places
     }
 
     fn accel_profile(&self) -> Option<&onecat_plan::AccelerationProfile> {

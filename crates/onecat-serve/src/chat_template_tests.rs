@@ -715,6 +715,29 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
 }
 
 #[test]
+fn str_format_fills_fields_by_order_number_and_name() {
+    let text = |tpl: &str| {
+        let family = TemplateFamily::QwenChatMl;
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", family)
+            .unwrap()
+            .render(
+                &[TemplateMessage::simple("user", "x")],
+                &RenderOptions::default(),
+            )
+            .map(|out| out.text)
+    };
+    let tpl = "{{ '<a{}> {}'.format(':b', 2) }}|{{ '{1}{0}{1}'.format('x', 'y') }}|{{ '{k}!'.format(k='v') }}|{{ '{{}}{}'.format(1) }}";
+    assert_eq!(text(tpl).unwrap(), "<a:b> 2|yxy|v!|{}1");
+    for bad in [
+        "{{ '{}{}'.format(1) }}",
+        "{{ '{k}'.format(1) }}",
+        "{{ '{'.format(1) }}",
+    ] {
+        assert!(text(bad).unwrap_err().contains("str.format"), "{bad}");
+    }
+}
+
+#[test]
 fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
     let tpl = "{{ s.strip() }}|{{ s.lstrip(' ').rstrip('!') }}|{{ s.startswith(('  he', 'no')) }}|{{ s.endswith('ld!') }}|{{ 'a,b,c'.split(',', 1)|join(';') }}|{{ 'foo bar'.replace('bar', 'baz') }}|{{ 'Hi'.lower() }}|{{ 'Hi'.upper() }}|{{ 'ababa'.find('ba') }}|{{ 'ababa'.rfind('ba') }}|{{ d.get('k', 'def') }}|{{ d.get('missing', 'fallback') }}|{{ d | tojson(ensure_ascii=False) }}";
     let renderer =

@@ -130,6 +130,7 @@ impl Hy4Rank {
             max_owned_blocks,
             max_context: plan.max_context as i32,
             step_rows: tokens,
+            places: max_batch,
         };
         let s = scratch(sess, model, &shape, tokens, max_batch, stream)?;
         ops_mem::stream_sync(stream)?;

@@ -62,6 +62,8 @@ struct Shape {
     max_context: i32,
     /// Tokens of the longest pass.
     step_rows: usize,
+    /// Requests at once.
+    places: usize,
 }
 
 /// A layer's caches. The index's part is there in the sparse layers only.

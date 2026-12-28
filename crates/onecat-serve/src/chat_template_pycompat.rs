@@ -35,6 +35,7 @@ fn eval_str_method(s: &str, method: &str, args: &[Value]) -> Result<Value, Error
         "split" => eval_str_split(s, args, false),
         "rsplit" => eval_str_split(s, args, true),
         "replace" => eval_str_replace(s, args),
+        "format" => eval_str_format(s, args),
         "lower" => {
             expect_arg_count(method, args, 0, 0)?;
             Ok(Value::from(s.to_lowercase()))
@@ -158,6 +159,51 @@ enum StripSide {
     Both,
     Left,
     Right,
+}
+
+/// `'<{}>'.format(x)`: fields by order, by number or by name, without conversions or format specs.
+fn eval_str_format(s: &str, args: &[Value]) -> Result<Value, Error> {
+    let bad = |what: &str| {
+        let text = format!("str.format: {what} in '{s}'");
+        Error::new(ErrorKind::InvalidOperation, text)
+    };
+    let (named, ordered) = match args.split_last() {
+        Some((last, rest)) if last.is_kwargs() => (Some(last), rest),
+        _ => (None, args),
+    };
+    let mut out = String::with_capacity(s.len());
+    let (mut rest, mut next) = (s, 0usize);
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let (brace, tail) = rest[at..].split_at(1);
+        if let Some(tail) = tail.strip_prefix(brace) {
+            out.push_str(brace);
+            rest = tail;
+            continue;
+        }
+        let (field, tail) = tail
+            .split_once('}')
+            .filter(|_| brace == "{")
+            .ok_or_else(|| bad("a single brace"))?;
+        let value = if field.is_empty() {
+            next += 1;
+            ordered.get(next - 1).cloned()
+        } else if let Ok(number) = field.parse::<usize>() {
+            ordered.get(number).cloned()
+        } else {
+            named
+                .and_then(|n| n.get_attr(field).ok())
+                .filter(|v| !v.is_undefined())
+        };
+        out.push_str(
+            &value
+                .ok_or_else(|| bad("a field without a value"))?
+                .to_string(),
+        );
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(Value::from(out))
 }
 
 fn eval_str_affix(s: &str, args: &[Value], is_prefix: bool) -> Result<Value, Error> {

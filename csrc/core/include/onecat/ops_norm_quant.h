@@ -366,6 +366,30 @@ OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
 OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
                                           OnecatStream stream);
 
+// From one block to the next over four streams that are not mixed with each other
+// (kernels/norm_quant/hc_plain.cu): streams += prev_post * rms_norm(block_out) * out_norm_w, then the
+// next block's weights pre = sigmoid(m * scale[0] + base) + eps and post = 2 sigmoid(m * scale[1] +
+// base) + eps with m = fn * rms_norm(all streams), and out = rms_norm(sum pre * stream) * in_norm_w.
+typedef struct OnecatHcPlainStepDesc {
+  const void* block_out_fp16;   // [num_tokens, hidden]; NULL: nothing to add
+  const void* out_norm_w_fp16;  // [hidden]
+  const float* prev_post_fp32;  // [num_tokens, 4]
+  float* streams_fp32;          // [num_tokens, 4, hidden]
+  const void* fn_weight_fp16;   // [8 or more, 4 * hidden]: 4 rows for pre, 4 for post
+  const float* scale_fp32;      // [2]
+  const float* base_fp32;       // [8]
+  const void* in_norm_w_fp16;   // [hidden]
+  void* out_fp16;               // [num_tokens, hidden]; may be block_out
+  float* out_post_fp32;         // [num_tokens, 4], not prev_post
+  float* sums_fp32;             // scratch, [num_tokens, 48, 32]
+  int32_t num_tokens;
+  int32_t hidden_size;          // a multiple of 1536
+  float norm_eps;
+  float hc_eps;
+} OnecatHcPlainStepDesc;
+
+OnecatStatus onecat_hc_plain_step_fp16(const OnecatHcPlainStepDesc* desc, OnecatStream stream);
+
 // Rows of a table in BF16, `heads` a token: each divided by its RMS (eps 2^-23) and scaled by its
 // head's weights. `valid` [num_tokens]: 0 leaves zeros. out_fp16 [num_tokens, heads * dim].
 OnecatStatus onecat_ngram_embed_norm_rows_bf16(const uint16_t* rows_bf16, const float* head_w_fp32,

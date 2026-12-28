@@ -4,8 +4,8 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatHcCollapseExpandDesc, OnecatHcMixesDesc, OnecatHcTransitionDesc, OnecatNgramGateDesc,
-    OnecatNgramGateOffsetsDesc, OnecatStream,
+    OnecatHcCollapseExpandDesc, OnecatHcMixesDesc, OnecatHcPlainStepDesc, OnecatHcTransitionDesc,
+    OnecatNgramGateDesc, OnecatNgramGateOffsetsDesc, OnecatStream,
 };
 use onecat_sys::{Comm, check, ffi};
 
@@ -67,6 +67,13 @@ pub fn hc_mixes_collapse_norm_fp16(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// From one block to the next over streams that are not mixed with each other.
+#[inline]
+pub fn hc_plain_step_fp16(desc: &OnecatHcPlainStepDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hc_plain_step_fp16(desc, stream) })?;
     Ok(())
 }
 
