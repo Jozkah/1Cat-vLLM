@@ -319,10 +319,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
-        /// Hy4.1-flash: also convert the attention's gates and outputs, which the checkpoint keeps in
-        /// 16 bits, to NVFP4. Faster and 1.3 GB a GPU smaller at some loss of precision.
-        #[arg(long)]
-        nvfp4_attention: bool,
+        /// Hy4.1-flash: bits of the attention's largest matrices, which the checkpoint keeps in 16. 8 is
+        /// close to lossless, 4 is not; both are faster and leave about 1 GB a GPU for the KV pool.
+        #[arg(long, default_value_t = 16, value_parser = parse_bits)]
+        attention_bits: u8,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -761,3 +761,12 @@ pub(crate) fn resolve_bench_max_context(
 #[cfg(test)]
 #[path = "cli_args_tests.rs"]
 mod tests;
+
+fn parse_bits(s: &str) -> Result<u8, String> {
+    match s {
+        "16" => Ok(16),
+        "8" => Ok(8),
+        "4" => Ok(4),
+        _ => Err("expected 16, 8 or 4".to_string()),
+    }
+}

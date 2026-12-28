@@ -10,6 +10,7 @@ use onecat_weights::WeightArena;
 use crate::LinearWeight;
 use crate::blocks::moe_dispatch::MoeExperts;
 
+use super::dense::Dense;
 use super::{MIX_ROWS, NOPE, ROPE, VALUE};
 
 /// How a block mixes the streams into its input and spreads its output over them.
@@ -36,14 +37,14 @@ pub(super) struct Attention {
     pub(super) sparse: bool,
     pub(super) q_a: LinearWeight,
     pub(super) q_norm: DevicePtr,
-    pub(super) q_b: LinearWeight,
+    pub(super) q_b: Dense,
     pub(super) kv_a: LinearWeight,
     pub(super) kv_norm: DevicePtr,
     pub(super) w_uk: DevicePtr,
     pub(super) w_uv: DevicePtr,
     pub(super) sink: DevicePtr,
-    pub(super) gate: LinearWeight,
-    pub(super) out: LinearWeight,
+    pub(super) gate: Dense,
+    pub(super) out: Dense,
     pub(super) out_norm: DevicePtr,
     /// `None`: the layer sees the last tokens only.
     pub(super) index: Option<Index>,
@@ -154,20 +155,21 @@ pub(super) fn attention(
     let (nope, value) = (NOPE as usize, VALUE as usize);
     let (latent, row, per_head) = (c.kv_lora_rank, c.kv_row(), nope + ROPE as usize);
     let part = |n: &str, rows: usize, cols: usize| linear(arena, &format!("{a}.{n}"), rows, cols);
+    let dense = |n: &str, rows, cols| Dense::resolve(arena, &format!("{a}.{n}"), rows, cols);
     let of = |n: &str, shape: &[usize]| tensor(arena, &format!("{a}.{n}"), shape);
     Ok(Attention {
         heads: heads as i32,
         sparse,
         q_a: part("q_a_proj", c.q_lora_rank, hidden)?,
         q_norm: of("q_a_layernorm.weight", &[c.q_lora_rank])?,
-        q_b: part("q_b_proj", heads * per_head, c.q_lora_rank)?,
+        q_b: dense("q_b_proj", heads * per_head, c.q_lora_rank)?,
         kv_a: part("kv_a_proj_with_mqa", row, hidden)?,
         kv_norm: of("kv_a_layernorm.weight", &[latent])?,
         w_uk: of("w_uk.weight", &[heads, latent, nope])?,
         w_uv: of("w_uv.weight", &[heads, value, latent])?,
         sink: of("sink", &[heads])?,
-        gate: part("out_gate", heads * value, hidden)?,
-        out: part("o_proj", hidden, heads * value)?,
+        gate: dense("out_gate", heads * value, hidden)?,
+        out: dense("o_proj", hidden, heads * value)?,
         out_norm: of("post_proj_norm.weight", &[hidden])?,
         index: picks,
     })

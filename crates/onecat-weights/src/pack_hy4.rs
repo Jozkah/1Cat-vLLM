@@ -24,6 +24,7 @@ use crate::pack_qwen4_aux::{
     append_col_split_tp, packer_threads, parallel_bytes_to_fp16, row_slice_bytes,
     write_ranks_parallel,
 };
+use crate::quantize_int8::quantize_int8;
 use crate::quantize_nvfp4::{quantize_nvfp4, shared_scale};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{
@@ -35,13 +36,10 @@ pub struct Hy4PackOptions {
     pub tp_size: usize,
     pub dedup_replicated: bool,
     pub skip_verify: bool,
-    /// Attention gates and outputs, the largest matrices beside the experts, in NVFP4 too. The checkpoint
-    /// keeps them in BF16, so this gives up precision for speed.
-    pub nvfp4_attention: bool,
+    /// Bits of the attention's largest matrices, which the checkpoint keeps in BF16. 8: INT8, 4: NVFP4.
+    /// Anything else leaves them in FP16.
+    pub attention_bits: u8,
 }
-
-/// What `nvfp4_attention` converts.
-const IN_NVFP4: [&str; 2] = [".self_attn.out_gate.weight", ".self_attn.o_proj.weight"];
 
 /// Rows and columns that the mixing kernels read: weights of the streams going into a block, weights of
 /// its output, and a mix of the streams with each other, which this family does not have.
@@ -508,6 +506,44 @@ fn rep_fp32(name: String, shape: Vec<usize>, v: &[f32]) -> PreparedRepEntry {
     }
 }
 
+/// The matrices of a layer's attention that are worth converting. In a sparse layer the queries' matrix
+/// takes one launch with that of the index as they are.
+fn in_fewer_bits(bits: u8, sparse: bool) -> &'static [&'static str] {
+    match bits {
+        4 => &[".self_attn.out_gate.weight", ".self_attn.o_proj.weight"],
+        8 if sparse => &[".self_attn.out_gate.weight", ".self_attn.o_proj.weight"],
+        8 => &[
+            ".self_attn.out_gate.weight",
+            ".self_attn.o_proj.weight",
+            ".self_attn.q_b_proj.weight",
+        ],
+        _ => &[],
+    }
+}
+
+/// Codes and scales in place of a matrix in FP16.
+fn in_int8(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
+    let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
+    let parts = e
+        .per_rank
+        .iter()
+        .map(|p| quantize_int8(p, rows, cols))
+        .collect::<Result<Vec<_>>>()?;
+    let (codes, scales) = parts.into_iter().map(|q| (q.codes, q.scales)).unzip();
+    let tensor = |end: &str, dtype, shape: [usize; 2], per_rank| ShardedTensor {
+        canon: format!("{}_{end}", e.name),
+        dtype,
+        layout: "row_major",
+        global_scale: 1.0,
+        shape: vec![shape[0] as i64, shape[1] as i64],
+        per_rank,
+    };
+    Ok([
+        tensor("int8", "uint8", [rows, cols], codes),
+        tensor("int8_scale", "fp16", [cols / 128, rows], scales),
+    ])
+}
+
 /// Codes and scales in place of a matrix in FP16.
 fn in_nvfp4(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
     let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
@@ -680,12 +716,17 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
     ];
     write_sharded_entries_parallel(&mut writers, &ends, false)?;
     for l in 0..cfg.num_hidden_layers {
-        let (small, whole): (Vec<_>, Vec<_>) = src.sharded(l)?.into_iter().partition(|e| {
-            opts.nvfp4_attention && IN_NVFP4.iter().any(|name| e.name.ends_with(name))
-        });
+        let small = in_fewer_bits(opts.attention_bits, cfg.hy4.is_sparse(l));
+        let (small, whole): (Vec<_>, Vec<_>) = src
+            .sharded(l)?
+            .into_iter()
+            .partition(|e| small.iter().any(|name| e.name.ends_with(name)));
         write_sharded_entries_parallel(&mut writers, &whole, false)?;
         for e in small {
-            for t in in_nvfp4(e)? {
+            for t in match opts.attention_bits {
+                4 => in_nvfp4(e)?,
+                _ => in_int8(e)?,
+            } {
                 write_sharded_tensor(&mut writers, &t)?;
             }
         }

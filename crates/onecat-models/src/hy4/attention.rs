@@ -9,7 +9,7 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    Comm, DeviceBuffer, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedDesc,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedDesc,
     OnecatMlaDcpCombineDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaLatent576PrepDesc,
     OnecatRmsNormDesc, OnecatStream, Session,
 };
@@ -17,6 +17,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 use crate::{GraphCaptureDims, LinearWeight};
 
+use super::dense::Dense;
 use super::ffn::Flow;
 use super::short;
 use super::weights::{Attention, Layer};
@@ -64,40 +65,18 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (s, rows) = (&self.s, dims.num_tokens);
-        let work = (s.work.as_mut_ptr(), s.work.len());
         let x = at(&s.normed, 0);
-        // The three or five projections of the block's input, then those of the normed query latent.
-        let short = short::fits(rows);
-        let mut index_keys = (at_mut(&s.index_key, 0), 0);
-        let mut index_weights = (at_mut(&s.index_weights, 0), 0);
-        let mut ways = vec![&w.q_a, &w.kv_a];
-        if let Some(index) = &w.index {
-            ways.extend([&index.key, &index.head_weights]);
-            index_keys.1 = index.key.out_features();
-            index_weights.1 = index.head_weights.out_features();
-        }
-        let outs = [
-            (at_mut(&s.q_latent, 0), self.shape.q_rank),
-            (at_mut(&s.kv, 0), ROW),
-            index_keys,
-            index_weights,
+        // The two or four projections of the block's input, and its gate.
+        let mut ways = vec![
+            (&w.q_a, at_mut(&s.q_latent, 0)),
+            (&w.kv_a, at_mut(&s.kv, 0)),
         ];
-        let mut outs: Vec<_> = outs.into_iter().filter(|(_, n)| *n > 0).collect();
-        // A gate in four bits has a kernel of its own.
-        let gate = (at_mut(&s.gate, 0), w.heads * VALUE);
-        if matches!(w.gate, LinearWeight::Fp16 { .. }) {
-            ways.push(&w.gate);
-            outs.push(gate);
-        } else {
-            let (x, out) = (x.as_ptr(), gate.0.as_mut_ptr());
-            w.gate.forward(sess, x, out, rows, work.0, work.1, stream)?;
+        if let Some(index) = &w.index {
+            ways.push((&index.key, at_mut(&s.index_key, 0)));
+            ways.push((&index.head_weights, at_mut(&s.index_weights, 0)));
         }
-        if !(short && short::stacked(x, &ways, &outs, 0, rows, stream)?) {
-            for (way, (out, _)) in ways.iter().zip(&outs) {
-                let out = out.as_mut_ptr();
-                way.forward(sess, x.as_ptr(), out, rows, work.0, work.1, stream)?;
-            }
-        }
+        let gate = at_mut(&s.gate, 0);
+        self.products(sess, x, ways, (&w.gate, gate), rows, stream)?;
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
                 input: s.q_latent.as_ptr(),
@@ -110,19 +89,14 @@ impl Hy4Rank {
             },
             stream,
         )?;
-        let q = at(&s.q_latent, 0);
-        let mut ways = vec![&w.q_b];
-        let mut outs = vec![(at_mut(&s.heads, 0), w.heads * (NOPE + ROPE))];
+        // Those of the normed query latent.
+        let mut ways = Vec::new();
         if let Some(index) = &w.index {
-            ways.push(&index.query);
-            outs.push((at_mut(&s.index_query, 0), index.query.out_features()));
+            ways.push((&index.query, at_mut(&s.index_query, 0)));
         }
-        if !(short && short::stacked(q, &ways, &outs, 0, rows, stream)?) {
-            for (way, (out, _)) in ways.iter().zip(&outs) {
-                let out = out.as_mut_ptr();
-                way.forward(sess, q.as_ptr(), out, rows, work.0, work.1, stream)?;
-            }
-        }
+        let heads = at_mut(&s.heads, 0);
+        let q = at(&s.q_latent, 0);
+        self.products(sess, q, ways, (&w.q_b, heads), rows, stream)?;
         self.keep_rows(w, cache, dims, stream)?;
         self.by_head(
             sess,
@@ -159,15 +133,40 @@ impl Hy4Rank {
             values,
             stream,
         )?;
-        w.out.forward(
-            sess,
-            s.heads.as_ptr(),
-            s.out.as_mut_ptr(),
-            rows,
-            work.0,
-            work.1,
-            stream,
-        )
+        let (from, to) = (at(&s.heads, 0), at_mut(&s.out, 0));
+        w.out.forward(sess, from, to, rows, &s.work, stream)
+    }
+
+    /// `x` times all of `ways` and `last`, each into its place: in a short pass in one launch, as far as
+    /// they are in FP16.
+    fn products<'w>(
+        &self,
+        sess: &Session,
+        x: DevicePtr,
+        mut ways: Vec<(&'w LinearWeight, DeviceMutPtr)>,
+        last: (&'w Dense, DeviceMutPtr),
+        rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let work = &self.s.work;
+        match last.0.in_fp16() {
+            Some(w) => ways.push((w, last.1)),
+            None => last.0.forward(sess, x, last.1, rows, work, stream)?,
+        }
+        let (weights, outs): (Vec<_>, Vec<_>) = ways
+            .iter()
+            .map(|&(w, out)| (w, (out, w.out_features())))
+            .unzip();
+        if ways.is_empty()
+            || (short::fits(rows) && short::stacked(x, &weights, &outs, 0, rows, stream)?)
+        {
+            return Ok(());
+        }
+        for (w, out) in ways {
+            let (x, out, size) = (x.as_ptr(), out.as_mut_ptr(), work.len());
+            w.forward(sess, x, out, rows, work.as_mut_ptr(), size, stream)?;
+        }
+        Ok(())
     }
 
     /// Rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.

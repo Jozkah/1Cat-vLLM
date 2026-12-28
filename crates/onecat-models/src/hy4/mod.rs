@@ -7,6 +7,7 @@
 //! table that stays in host memory.
 
 mod attention;
+mod dense;
 mod draft;
 mod ffn;
 mod index;

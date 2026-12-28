@@ -205,7 +205,7 @@ fn every_rank_gets_its_heads_columns_and_experts() {
         tp_size: TP,
         dedup_replicated: false,
         skip_verify: false,
-        nvfp4_attention: false,
+        attention_bits: 16,
     };
     pack_hy4(&src.0, &dst.0, &opts).unwrap();
     let files: Vec<_> = (0..TP)

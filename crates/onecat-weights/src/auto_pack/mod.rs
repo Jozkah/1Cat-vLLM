@@ -44,8 +44,8 @@ pub struct HfPackOptions {
     pub mmproj: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
-    /// Hy4.1: the attention's gates and outputs in NVFP4 instead of FP16.
-    pub nvfp4_attention: bool,
+    /// Hy4.1: bits of the attention's largest matrices (16, 8 or 4).
+    pub attention_bits: u8,
 }
 
 impl Default for HfPackOptions {
@@ -61,7 +61,7 @@ impl Default for HfPackOptions {
             mmproj: None,
             prepack_qpn2: false,
             dedup_replicated: true,
-            nvfp4_attention: false,
+            attention_bits: 16,
         }
     }
 }

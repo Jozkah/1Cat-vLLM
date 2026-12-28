@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
-            nvfp4_attention,
+            attention_bits,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
-            nvfp4_attention,
+            attention_bits,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
