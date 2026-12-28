@@ -25,7 +25,7 @@ int fails = 0;
 #define OK(x) do { if (cudaError_t e = (x); e != cudaSuccess) { std::fprintf(stderr, "cuda %s line %d\n", cudaGetErrorString(e), __LINE__); std::exit(2); } } while (0)
 #define ST(x) do { if ((x) != ONECAT_OK) { std::fprintf(stderr, "%s line %d\n", onecat_last_error(), __LINE__); std::exit(2); } } while (0)
 template <class T> T* up(const std::vector<T>& v) { T* p; OK(cudaMalloc(&p, v.size() * sizeof(T) + 256)); OK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); OK(cudaDeviceSynchronize()); return p; }
-template <class T> T* room(size_t n) { T* p; OK(cudaMalloc(&p, n * sizeof(T) + 256)); OK(cudaMemset(p, 0, n * sizeof(T) + 256)); return p; }
+template <class T> T* room(size_t n) { T* p; OK(cudaMalloc(&p, n * sizeof(T) + 256)); OK(cudaMemset(p, 0, n * sizeof(T) + 256)); OK(cudaDeviceSynchronize()); return p; }
 template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(n); OK(cudaDeviceSynchronize()); OK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
 std::vector<half> noise(size_t n, float scale, unsigned seed) { std::mt19937 g(seed); std::normal_distribution<float> d(0.f, scale); std::vector<half> v(n); for (auto& x : v) x = __float2half(d(g)); return v; }
 void check(bool good, const char* what, int a, int b, int c, double worst) { std::printf("%s %s %d %d %d: off by %.2e rms\n", good ? "ok  " : "FAIL", what, a, b, c, worst); std::fflush(stdout); fails += !good; }
