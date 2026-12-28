@@ -18,6 +18,7 @@ use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
 
 use super::ffn::Flow;
+use super::short;
 use super::weights::{Attention, Layer};
 use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE, at, at_mut};
 
@@ -49,16 +50,32 @@ impl Hy4Rank {
             rows,
             stream,
         )?;
-        let x = s.normed.as_ptr();
-        w.q_a.forward(
-            sess,
-            x,
-            s.q_latent.as_mut_ptr(),
-            rows,
-            work.0,
-            work.1,
-            stream,
-        )?;
+        let x = at(&s.normed, 0);
+        // The three or five projections of the block's input, then those of the normed query latent.
+        let short = short::fits(rows);
+        let mut index_keys = (at_mut(&s.index_key, 0), 0);
+        let mut index_weights = (at_mut(&s.index_weights, 0), 0);
+        let mut ways = vec![&w.q_a, &w.kv_a];
+        if let Some(index) = &w.index {
+            ways.extend([&index.key, &index.head_weights]);
+            index_keys.1 = index.key.out_features();
+            index_weights.1 = index.head_weights.out_features();
+        }
+        ways.push(&w.gate);
+        let outs = [
+            (at_mut(&s.q_latent, 0), self.shape.q_rank),
+            (at_mut(&s.kv, 0), ROW),
+            index_keys,
+            index_weights,
+            (at_mut(&s.gate, 0), w.heads * VALUE),
+        ];
+        let outs: Vec<_> = outs.into_iter().filter(|(_, n)| *n > 0).collect();
+        if !(short && short::stacked(x, &ways, &outs, 0, rows, stream)?) {
+            for (way, (out, _)) in ways.iter().zip(&outs) {
+                let out = out.as_mut_ptr();
+                way.forward(sess, x.as_ptr(), out, rows, work.0, work.1, stream)?;
+            }
+        }
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
                 input: s.q_latent.as_ptr(),
@@ -71,13 +88,19 @@ impl Hy4Rank {
             },
             stream,
         )?;
-        let q = s.q_latent.as_ptr();
-        w.q_b
-            .forward(sess, q, s.heads.as_mut_ptr(), rows, work.0, work.1, stream)?;
-        w.kv_a
-            .forward(sess, x, s.kv.as_mut_ptr(), rows, work.0, work.1, stream)?;
-        w.gate
-            .forward(sess, x, s.gate.as_mut_ptr(), rows, work.0, work.1, stream)?;
+        let q = at(&s.q_latent, 0);
+        let mut ways = vec![&w.q_b];
+        let mut outs = vec![(at_mut(&s.heads, 0), w.heads * (NOPE + ROPE))];
+        if let Some(index) = &w.index {
+            ways.push(&index.query);
+            outs.push((at_mut(&s.index_query, 0), index.query.out_features()));
+        }
+        if !(short && short::stacked(q, &ways, &outs, 0, rows, stream)?) {
+            for (way, (out, _)) in ways.iter().zip(&outs) {
+                let out = out.as_mut_ptr();
+                way.forward(sess, q.as_ptr(), out, rows, work.0, work.1, stream)?;
+            }
+        }
         self.keep_rows(w, cache, dims, stream)?;
         self.by_head(
             sess,

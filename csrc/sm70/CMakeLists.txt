@@ -250,6 +250,7 @@ onecat_add_test_if_exists(test_moe_prefill_tiles "tests/test_moe_prefill_tiles")
 onecat_add_test_if_exists(test_mla_latent576_damp_gate "tests/test_mla_latent576_damp_gate")
 onecat_add_test_if_exists(test_pooled_index "tests/test_pooled_index")
 onecat_add_test_if_exists(test_ngram_rows "tests/test_ngram_rows")
+onecat_add_test_if_exists(test_latent_attention_steps "tests/test_latent_attention_steps")
 onecat_add_test_if_exists(test_hc_plain "tests/test_hc_plain")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.

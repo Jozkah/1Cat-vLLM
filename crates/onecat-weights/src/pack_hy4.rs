@@ -183,33 +183,35 @@ impl Source<'_> {
 
     fn replicated(&self, l: usize) -> Result<Vec<PreparedRepEntry>> {
         let (src, dst) = (format!("model.layers.{l}"), format!("layers.{l}"));
-        let mut names: Vec<(String, String)> = [
-            "input_layernorm.weight",
-            "post_attention_layernorm.weight",
-            "self_attn.q_a_proj.weight",
-            "self_attn.q_a_layernorm.weight",
-            "self_attn.kv_a_proj_with_mqa.weight",
-            "self_attn.kv_a_layernorm.weight",
-            "self_attn.post_proj_norm.weight",
-        ]
-        .map(|n| (n.to_string(), n.to_string()))
-        .to_vec();
+        // The projections of a block's input stand one behind the other: read as one matrix, they take one
+        // launch in a short pass.
+        let same = |n: &str| (format!("self_attn.{n}"), format!("self_attn.{n}"));
+        let index = |from: &str, to: &str| {
+            (
+                format!("self_attn.compressed_indexer.{from}"),
+                format!("self_attn.indexer.{to}.weight"),
+            )
+        };
+        let mut names = vec![same("q_a_proj.weight"), same("kv_a_proj_with_mqa.weight")];
         if self.cfg.hy4.is_sparse(l) {
-            for (from, to) in [
-                ("token_key_projection.weight", "key.weight"),
-                ("token_key_norm.weight", "key_norm.weight"),
-                ("key_value_projection.weight", "pool_value.weight"),
-                ("key_gate_projection.weight", "pool_gate.weight"),
-                ("intra_group_ape", "pool_bias.weight"),
-                ("key_norm.weight", "pool_norm.weight"),
-                ("query_projection.weight", "query.weight"),
-                ("head_weight_projection.weight", "head_weights.weight"),
-            ] {
-                names.push((
-                    format!("self_attn.compressed_indexer.{from}"),
-                    format!("self_attn.indexer.{to}"),
-                ));
-            }
+            names.extend([
+                index("token_key_projection.weight", "key"),
+                index("head_weight_projection.weight", "head_weights"),
+                index("token_key_norm.weight", "key_norm"),
+                index("key_value_projection.weight", "pool_value"),
+                index("key_gate_projection.weight", "pool_gate"),
+                index("intra_group_ape", "pool_bias"),
+                index("key_norm.weight", "pool_norm"),
+                index("query_projection.weight", "query"),
+            ]);
+        }
+        names.extend([
+            same("q_a_layernorm.weight"),
+            same("kv_a_layernorm.weight"),
+            same("post_proj_norm.weight"),
+        ]);
+        for norm in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+            names.push((norm.into(), norm.into()));
         }
         if l < self.cfg.hy4.dense_layers {
             names.push((

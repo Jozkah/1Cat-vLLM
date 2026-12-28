@@ -20,7 +20,8 @@ use super::{Hy4Rank, IndexCache, POOLS, SEARCH_ROWS, TOPK, at, at_mut};
 const LONG_ROWS: usize = 24;
 
 impl Hy4Rank {
-    /// Keeps the keys of the step's tokens and leaves the list of every row in `s.found`. `lists_done`: an
+    /// Keeps the keys of the step's tokens and leaves the list of every row in `s.found`. The keys, queries
+    /// and head weights are projected already. `lists_done`: an
     /// earlier layer of the step has written which blocks this rank holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_index(
@@ -34,42 +35,12 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (s, shape, c) = (&self.s, &self.shape, &self.cfg);
-        let work = (s.work.as_mut_ptr(), s.work.len());
         let total = dims.num_tokens;
         let (heads, dim, pool) = (
             c.index_heads as i32,
             c.index_head_dim as i32,
             c.index_pool as i32,
         );
-        let x = s.normed.as_ptr();
-        w.key.forward(
-            sess,
-            x,
-            s.index_key.as_mut_ptr(),
-            total,
-            work.0,
-            work.1,
-            stream,
-        )?;
-        w.query.forward(
-            sess,
-            s.q_latent.as_ptr(),
-            s.index_query.as_mut_ptr(),
-            total,
-            work.0,
-            work.1,
-            stream,
-        )?;
-        w.head_weights.forward(
-            sess,
-            x,
-            s.index_weights.as_mut_ptr(),
-            total,
-            work.0,
-            work.1,
-            stream,
-        )?;
-
         let io = &self.step_io;
         let table = at(&io.d_block_table, 0).as_typed_ptr::<i32>();
         let rope = at(&self.sparse_rope, 0).as_typed_ptr::<f32>();

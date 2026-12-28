@@ -12,6 +12,7 @@ mod index;
 mod init;
 mod ngram;
 mod runner;
+mod short;
 mod weights;
 
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr};

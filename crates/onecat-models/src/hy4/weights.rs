@@ -53,7 +53,7 @@ pub(super) struct Mlp {
 }
 
 pub(super) struct Experts {
-    pub(super) router: DevicePtr,
+    pub(super) router: LinearWeight,
     pub(super) router_bias: DevicePtr,
     pub(super) into: LinearWeight,
     pub(super) out: LinearWeight,
@@ -184,11 +184,7 @@ pub(super) fn layers(arena: &WeightArena, cfg: &ModelConfig, tp: usize) -> Resul
                 None
             } else {
                 Some(Experts {
-                    router: tensor(
-                        arena,
-                        &format!("{m}.gate.weight"),
-                        &[cfg.num_experts, hidden],
-                    )?,
+                    router: linear(arena, &format!("{m}.gate"), cfg.num_experts, hidden)?,
                     router_bias: tensor(arena, &format!("{m}.gate.bias"), &[cfg.num_experts])?,
                     into: linear(arena, &format!("{m}.expert_in"), c.expert_dim, hidden)?,
                     out: linear(arena, &format!("{m}.expert_out"), hidden, c.expert_dim)?,

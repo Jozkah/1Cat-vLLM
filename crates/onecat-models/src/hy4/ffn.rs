@@ -4,7 +4,7 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::norm_hc as ops_norm;
@@ -13,9 +13,11 @@ use onecat_ops::{
     OnecatHcPlainStepDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 
+use crate::LinearWeight;
 use crate::blocks::moe_dispatch::MoeForwardArgs;
 use crate::blocks::require_comm;
 
+use super::short;
 use super::weights::{Layer, Mix, Mlp};
 use super::{Hy4Rank, at, at_mut};
 
@@ -149,13 +151,18 @@ impl Hy4Rank {
         )
     }
 
+    /// The gated activation of `s.gate_up`, into `s.inner`.
+    fn gated(&self, inner: i32, rows: i32, stream: OnecatStream) -> Result<()> {
+        let (from, to) = (at(&self.s.gate_up, 0), at_mut(&self.s.inner, 0));
+        ops_norm::silu_and_mul_fp16(from, to, rows, inner, 0.0, stream)
+    }
+
     /// This rank's part of an MLP's output, into `s.out`.
     fn mlp(
         &self,
         sess: &Session,
         mlp: &Mlp,
         inner: i32,
-        limit: f32,
         rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -171,14 +178,7 @@ impl Hy4Rank {
             work.1,
             stream,
         )?;
-        ops_norm::silu_and_mul_fp16(
-            at(&s.gate_up, 0),
-            at_mut(&s.inner, 0),
-            rows,
-            inner,
-            limit,
-            stream,
-        )?;
+        self.gated(inner, rows, stream)?;
         mlp.down.forward(
             sess,
             s.inner.as_ptr(),
@@ -204,31 +204,54 @@ impl Hy4Rank {
         let streams = (at(&s.streams, 0), at_mut(&s.normed, 0));
         self.read_streams(flow, &layer.ffn_mix, layer.ffn_norm, streams, rows, stream)?;
         let Some(moe) = &layer.experts else {
-            self.mlp(sess, &layer.mlp, shape.dense_inner, 0.0, rows, stream)?;
+            self.mlp(sess, &layer.mlp, shape.dense_inner, rows, stream)?;
             return self.write_streams(flow, comm, layer.ffn_out_norm, rows, stream);
         };
-        self.mlp(sess, &layer.mlp, shape.shared_inner, 0.0, rows, stream)?;
-        ops_norm::moe_gate_sigmoid_bias_topk_fp16(
-            &OnecatMoeSigmoidTopkDesc {
-                hidden_fp16: s.normed.as_ptr(),
-                gate_weight_fp16: moe.router.as_ptr(),
-                router_biases: moe.router_bias.as_typed_ptr::<f32>(),
-                logits_scratch: at_mut(&s.route_logits, 0).as_typed_mut_ptr::<f32>(),
-                out_topk_ids: at_mut(&s.route_ids, 0).as_typed_mut_ptr::<i32>(),
-                out_topk_weights: at_mut(&s.route_weights, 0).as_typed_mut_ptr::<f32>(),
-                num_tokens: rows,
-                hidden_size: shape.hidden,
-                num_experts: shape.experts,
-                top_k: shape.active_experts,
-                routed_scale: self.cfg.routed_scale,
-                bias_on_logits: false,
-                ..Default::default()
-            },
-            stream,
-        )?;
-        let into = s.expert_in.as_mut_ptr();
-        moe.into
-            .forward(sess, s.normed.as_ptr(), into, rows, work.0, work.1, stream)?;
+        let x = at(&s.normed, 0);
+        let mut route = OnecatMoeSigmoidTopkDesc {
+            hidden_fp16: x.as_ptr(),
+            router_biases: moe.router_bias.as_typed_ptr::<f32>(),
+            out_topk_ids: at_mut(&s.route_ids, 0).as_typed_mut_ptr::<i32>(),
+            out_topk_weights: at_mut(&s.route_weights, 0).as_typed_mut_ptr::<f32>(),
+            num_tokens: rows,
+            hidden_size: shape.hidden,
+            num_experts: shape.experts,
+            top_k: shape.active_experts,
+            routed_scale: self.cfg.routed_scale,
+            bias_on_logits: false,
+            ..Default::default()
+        };
+        let gate_up = &layer.mlp.gate_up;
+        let outs = [
+            (at_mut(&s.route_logits, 0), shape.experts),
+            (at_mut(&s.expert_in, 0), moe.into.out_features()),
+            (at_mut(&s.gate_up, 0), gate_up.out_features()),
+        ];
+        let short = short::fits(rows)
+            && short::stacked(
+                x,
+                &[&moe.router, &moe.into, gate_up],
+                &outs,
+                1,
+                rows,
+                stream,
+            )?;
+        if short {
+            route.logits_fp32 = at(&s.route_logits, 0).as_typed_ptr::<f32>();
+            ops_norm::moe_sigmoid_bias_topk_fp32(&route, stream)?;
+            self.gated(shape.shared_inner, rows, stream)?;
+        } else {
+            self.mlp(sess, &layer.mlp, shape.shared_inner, rows, stream)?;
+            let LinearWeight::Fp16 { weight, .. } = moe.router else {
+                bail!("the router's weights are not FP16");
+            };
+            route.gate_weight_fp16 = weight.as_ptr();
+            route.logits_scratch = at_mut(&s.route_logits, 0).as_typed_mut_ptr::<f32>();
+            ops_norm::moe_gate_sigmoid_bias_topk_fp16(&route, stream)?;
+            let into = s.expert_in.as_mut_ptr();
+            moe.into
+                .forward(sess, x.as_ptr(), into, rows, work.0, work.1, stream)?;
+        }
         moe.experts.forward(
             sess,
             &MoeForwardArgs {
@@ -247,23 +270,26 @@ impl Hy4Rank {
         )?;
         // The way back to the full width is the same on every rank, so it can run on this rank's part of
         // the sum; one exchange then serves the routed experts and the shared one.
-        let back = s.normed.as_mut_ptr();
-        moe.out.forward(
-            sess,
-            s.expert_out.as_ptr(),
-            back,
-            rows,
-            work.0,
-            work.1,
-            stream,
-        )?;
-        ops_norm::add_fp16(
-            at(&s.out, 0),
-            at(&s.normed, 0),
-            at_mut(&s.out, 0),
-            i64::from(rows) * i64::from(shape.hidden),
-            stream,
-        )?;
+        let back = (at(&s.expert_out, 0), &moe.out);
+        let shared = (at(&s.inner, 0), &layer.mlp.down);
+        if !(short && short::sum(back, shared, at_mut(&s.out, 0), rows, stream)?) {
+            let to = s.normed.as_mut_ptr();
+            moe.out
+                .forward(sess, back.0.as_ptr(), to, rows, work.0, work.1, stream)?;
+            if short {
+                let out = s.out.as_mut_ptr();
+                shared
+                    .1
+                    .forward(sess, shared.0.as_ptr(), out, rows, work.0, work.1, stream)?;
+            }
+            ops_norm::add_fp16(
+                at(&s.out, 0),
+                at(&s.normed, 0),
+                at_mut(&s.out, 0),
+                i64::from(rows) * i64::from(shape.hidden),
+                stream,
+            )?;
+        }
         self.write_streams(flow, comm, layer.ffn_out_norm, rows, stream)
     }
 }
