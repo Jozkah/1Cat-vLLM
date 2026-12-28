@@ -60,6 +60,8 @@ struct Shape {
     score_stride: usize,
     max_owned_blocks: usize,
     max_context: i32,
+    /// Tokens of the longest pass.
+    step_rows: usize,
 }
 
 /// A layer's caches. The index's part is there in the sparse layers only.

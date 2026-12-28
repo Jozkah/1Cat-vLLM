@@ -9,9 +9,9 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    Comm, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpLatent576AttnDesc, OnecatMlaLatent576PrepDesc, OnecatRmsNormDesc, OnecatStream,
-    Session,
+    Comm, DeviceBuffer, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaLatent576PrepDesc,
+    OnecatRmsNormDesc, OnecatStream, Session,
 };
 
 use crate::GraphCaptureDims;
@@ -19,6 +19,11 @@ use crate::blocks::require_comm;
 
 use super::weights::{Attention, Layer};
 use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE, at, at_mut};
+
+/// Up to so many tokens the queries, the reading and the sums go in one trip, and from so many on a
+/// rank writes its sums straight into the memory of the others.
+const ONE_TRIP_ROWS: usize = 20;
+const DIRECT_ROWS: usize = 40;
 
 impl Hy4Rank {
     pub(super) fn run_attention(
@@ -213,9 +218,78 @@ impl Hy4Rank {
         let (total, heads, ranks) = (dims.num_tokens as usize, w.heads as usize, shape.dcp);
         let query = heads * ROW as usize;
         let value = heads * LATENT as usize;
+        // Every slice of the exchange has the size of a full one: the ranks write into each other's memory.
+        let full_sums = (EXCHANGE_ROWS.min(self.shape.step_rows) * value * 2).next_multiple_of(256);
+        let full_part =
+            full_sums + (EXCHANGE_ROWS.min(self.shape.step_rows) * heads * 4).next_multiple_of(256);
         for first in (0..total).step_by(EXCHANGE_ROWS) {
             let rows = EXCHANGE_ROWS.min(total - first);
             let mine = at(&s.queries, first * query * 2);
+            let direct = comm.filter(|c| ranks == 4 && heads == 16 && c.has_nvlink_p2p());
+            let (sums, part) = if direct.is_some() {
+                (full_sums, full_part)
+            } else {
+                let sums = (rows * value * 2).next_multiple_of(256);
+                (sums, sums + (rows * heads * 4).next_multiple_of(256))
+            };
+            let read = |queries: DevicePtr, into: &DeviceBuffer| OnecatMlaDcpLatent576AttnDesc {
+                q_fp16: queries.as_ptr(),
+                c_kv_cache_i8: at(&cache.latent, 0).as_typed_ptr::<i8>().cast(),
+                c_kv_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
+                k_rope_cache_fp16: cache.rope.as_ptr(),
+                block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
+                token_to_seq: at(&io.d_token_to_seq, first * 4).as_typed_ptr::<i32>(),
+                query_start_loc: at(&io.d_query_start_loc, 0).as_typed_ptr::<i32>(),
+                positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
+                topk_indices: list
+                    .byte_add(first * topk as usize * 4)
+                    .as_typed_ptr::<i32>(),
+                out_local_fp16: into.as_mut_ptr(),
+                lse_local_fp32: at_mut(into, sums).as_typed_mut_ptr::<f32>(),
+                workspace: s.work.as_mut_ptr(),
+                workspace_bytes: s.work.len(),
+                peer_stride_bytes: part as i64,
+                num_tokens: rows as i32,
+                token_offset: first as i32,
+                local_q_heads: w.heads,
+                max_blocks_per_seq: dims.max_blocks_per_seq,
+                block_size: shape.block,
+                topk,
+                dcp_size: ranks as i32,
+                dcp_rank: shape.dcp_rank as i32,
+                virtual_dummy_block: shape.dummy_block,
+                phys_dummy_block: shape.phys_dummy_block,
+                softmax_scale: 1.0 / ((NOPE + ROPE) as f32).sqrt(),
+                ..Default::default()
+            };
+            let join = |parts: &DeviceBuffer| OnecatMlaDcpCombineDesc {
+                out_partials_fp16: parts.as_ptr(),
+                lse_partials_fp32: at(parts, sums).as_typed_ptr::<f32>(),
+                attn_sink_fp32: w.sink.as_typed_ptr::<f32>(),
+                out_fp16: at_mut(&s.latents, first * value * 2).as_mut_ptr(),
+                peer_stride_bytes: part as i64,
+                num_tokens: rows as i32,
+                num_q_heads: w.heads,
+                head_dim: LATENT,
+                num_shards: ranks as i32,
+                max_position: shape.max_position,
+                ..Default::default()
+            };
+            if let Some(c) = direct {
+                // The ranks take the same way, since all of them see the same sizes.
+                let own = at(&s.queries, 0);
+                if total <= ONE_TRIP_ROWS {
+                    let (read, join) = (read(own, &s.received), join(&s.received));
+                    ops_mla::attn_mla_dcp_latent576_ll_fused(sess, c, &read, &join, stream)?;
+                    return Ok(());
+                }
+                if rows >= DIRECT_ROWS {
+                    let read = read(own, &s.received);
+                    ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream)?;
+                    ops_mla::attn_mla_dcp_combine_invrope(&join(&s.received), stream)?;
+                    continue;
+                }
+            }
             let queries = if ranks > 1 {
                 ops_comm::all_gather(
                     require_comm(comm, "Hy4 queries")?,
@@ -229,42 +303,7 @@ impl Hy4Rank {
             } else {
                 mine
             };
-            let sums = (rows * value * 2).next_multiple_of(256);
-            let part = sums + (rows * heads * 4).next_multiple_of(256);
-            ops_mla::attn_mla_dcp_latent576(
-                sess,
-                &OnecatMlaDcpLatent576AttnDesc {
-                    q_fp16: queries.as_ptr(),
-                    c_kv_cache_i8: at(&cache.latent, 0).as_typed_ptr::<i8>().cast(),
-                    c_kv_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
-                    k_rope_cache_fp16: cache.rope.as_ptr(),
-                    block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
-                    token_to_seq: at(&io.d_token_to_seq, first * 4).as_typed_ptr::<i32>(),
-                    query_start_loc: at(&io.d_query_start_loc, 0).as_typed_ptr::<i32>(),
-                    positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
-                    topk_indices: list
-                        .byte_add(first * topk as usize * 4)
-                        .as_typed_ptr::<i32>(),
-                    out_local_fp16: s.partial.as_mut_ptr(),
-                    lse_local_fp32: at_mut(&s.partial, sums).as_typed_mut_ptr::<f32>(),
-                    workspace: s.work.as_mut_ptr(),
-                    workspace_bytes: s.work.len(),
-                    peer_stride_bytes: part as i64,
-                    num_tokens: rows as i32,
-                    token_offset: first as i32,
-                    local_q_heads: w.heads,
-                    max_blocks_per_seq: dims.max_blocks_per_seq,
-                    block_size: shape.block,
-                    topk,
-                    dcp_size: ranks as i32,
-                    dcp_rank: shape.dcp_rank as i32,
-                    virtual_dummy_block: shape.dummy_block,
-                    phys_dummy_block: shape.phys_dummy_block,
-                    softmax_scale: 1.0 / ((NOPE + ROPE) as f32).sqrt(),
-                    ..Default::default()
-                },
-                stream,
-            )?;
+            ops_mla::attn_mla_dcp_latent576(sess, &read(queries, &s.partial), stream)?;
             let parts = if ranks > 1 {
                 ops_comm::all_to_all(
                     require_comm(comm, "Hy4 partial sums")?,
@@ -278,22 +317,7 @@ impl Hy4Rank {
             } else {
                 &s.partial
             };
-            ops_mla::attn_mla_dcp_combine_invrope(
-                &OnecatMlaDcpCombineDesc {
-                    out_partials_fp16: parts.as_ptr(),
-                    lse_partials_fp32: at(parts, sums).as_typed_ptr::<f32>(),
-                    attn_sink_fp32: w.sink.as_typed_ptr::<f32>(),
-                    out_fp16: at_mut(&s.latents, first * value * 2).as_mut_ptr(),
-                    peer_stride_bytes: part as i64,
-                    num_tokens: rows as i32,
-                    num_q_heads: w.heads,
-                    head_dim: LATENT,
-                    num_shards: ranks as i32,
-                    max_position: shape.max_position,
-                    ..Default::default()
-                },
-                stream,
-            )?;
+            ops_mla::attn_mla_dcp_combine_invrope(&join(parts), stream)?;
         }
         Ok(())
     }

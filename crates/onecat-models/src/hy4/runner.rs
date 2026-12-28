@@ -157,6 +157,11 @@ impl ModelRunner for Hy4Rank {
         ops_linear::load_gemm_code(sess, stream)?;
         if let Some(c) = comm {
             let _ = self.lm_head.ensure_p2p_ll_ready(Some(c), false)?;
+            // Sets the kernels up before the first exchange, in which a rank that loads would hold up one
+            // that waits.
+            let (read, join) = (Default::default(), Default::default());
+            let _ = ops_mla::attn_mla_dcp_latent576_ll_fused(sess, c, &read, &join, stream);
+            let _ = ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream);
             c.barrier(stream)?;
         }
         stream_sync(stream)
