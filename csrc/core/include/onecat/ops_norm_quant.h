@@ -366,6 +366,31 @@ OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
 OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
                                           OnecatStream stream);
 
+// Rows of a table in BF16, `heads` a token: each divided by its RMS (eps 2^-23) and scaled by its
+// head's weights. `valid` [num_tokens]: 0 leaves zeros. out_fp16 [num_tokens, heads * dim].
+OnecatStatus onecat_ngram_embed_norm_rows_bf16(const uint16_t* rows_bf16, const float* head_w_fp32,
+                                               const int32_t* valid, void* out_fp16,
+                                               int32_t num_tokens, int32_t heads, int32_t dim,
+                                               OnecatStream stream);
+
+typedef struct OnecatNgramGateOffsetsDesc {
+  const void* kv_fp16;          // [num_tokens, streams + 1, hidden]: a key a stream, then the value
+  const float* kv_bias_fp32;    // [streams + 1, hidden]
+  const float* gate_w_fp32;     // [streams, hidden] weighs query times key
+  const float* value_w_fp32;    // [hidden] scales the normed value
+  const float* offsets_fp32;    // [streams, hidden] added to the stream's gate
+  const int32_t* valid;         // [num_tokens] 0: the token's streams stay as they are
+  float* hidden_inout_fp32;     // [num_tokens, streams, hidden]
+  int32_t num_tokens;
+  int32_t streams;              // 4
+  int32_t hidden;
+} OnecatNgramGateOffsetsDesc;
+
+// stream += norm(value) * value_w * (sigmoid(sign(d) sqrt(max(|d|, 1e-6))) + offsets), with d the
+// weighted product of the normed stream and its normed key over sqrt(hidden).
+OnecatStatus onecat_ngram_embed_gate_offsets_fp32(const OnecatNgramGateOffsetsDesc* desc,
+                                                  OnecatStream stream);
+
 typedef struct OnecatSliceCopyDesc {
   const void* src;
   void* dst;

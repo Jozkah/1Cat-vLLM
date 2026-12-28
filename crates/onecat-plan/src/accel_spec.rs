@@ -639,6 +639,10 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::HyV4Flash => (
+            AccelDecision::fallback(SpecAccelPolicy::None, "no drafter for this family yet"),
+            0,
+        ),
         ModelFamily::Gemma4 if drafter.has_mtp => {
             let mk = k.min(5);
             let mode = spec_mode_label(config, model_cfg, mk);

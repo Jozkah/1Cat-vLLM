@@ -13,6 +13,8 @@ use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const GLM_LOOP_EXTRA_EOS: &[i32] = &[154_820, 154_827, 154_829];
+/// The end of a turn.
+const HY4_EXTRA_EOS: &[i32] = &[120_025];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 
@@ -129,6 +131,20 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+            },
+            Self::HyV4Flash => ModelCapabilities {
+                supports_dynamic_k: false,
+                supports_decode_lookahead: false,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: false,
+                has_non_gdn_recurrent_prefix_state: false,
+                extra_eos_token_ids: HY4_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: None,
+                fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
+                supports_l2_hicache: false,
+                supports_l2_state_offload: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -336,7 +352,7 @@ impl ModelConfig {
     #[inline]
     pub fn prefix_state_kind(&self) -> PrefixStateKind {
         match self.family {
-            ModelFamily::Gemma4 => PrefixStateKind::None,
+            ModelFamily::Gemma4 | ModelFamily::HyV4Flash => PrefixStateKind::None,
             ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 if self.num_gdn_layers() > 0 {
                     PrefixStateKind::Recurrent

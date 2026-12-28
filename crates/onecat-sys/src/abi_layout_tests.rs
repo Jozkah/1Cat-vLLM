@@ -13363,6 +13363,336 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaIdxWkWprojDesc, weight_scale),
     ),
     (
+        "OnecatPooledIndexKeysDesc",
+        None,
+        size_of::<ffi::OnecatPooledIndexKeysDesc>(),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("k_raw_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, k_raw_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("k_norm_w_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, k_norm_w_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("value_w_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, value_w_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("gate_w_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, gate_w_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("member_bias_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, member_bias_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("pool_norm_w_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, pool_norm_w_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("cos_sin_cache"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, cos_sin_cache),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("token_keys_fp16"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, token_keys_fp16),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("pool_keys_i8"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, pool_keys_i8),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("pool_scales_fp32"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, pool_scales_fp32),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, block_table),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, token_to_seq),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, positions),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, num_tokens),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("dim"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, dim),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("pool"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, pool),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("max_position"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, max_position),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, block_size),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("dcp_size"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, dcp_size),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("dcp_rank"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, dcp_rank),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("virtual_dummy_block"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, virtual_dummy_block),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("phys_dummy_block"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, phys_dummy_block),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("norm_eps"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, norm_eps),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        None,
+        size_of::<ffi::OnecatPooledIndexScoreDesc>(),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, q_fp16),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("weights_fp16"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, weights_fp16),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("cos_sin_cache"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, cos_sin_cache),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("pool_keys_i8"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, pool_keys_i8),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("pool_scales_fp32"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, pool_scales_fp32),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, block_table),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, token_to_seq),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, positions),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("seq_lens"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, seq_lens),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("owned_lb"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, owned_lb),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("owned_counts"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, owned_counts),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("out_scores_fp16"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, out_scores_fp16),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("out_last_visible"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, out_last_visible),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, num_rows),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, num_seqs),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("heads"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, heads),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("dim"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, dim),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("pool"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, pool),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("max_position"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, max_position),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("max_owned_blocks"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, max_owned_blocks),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, block_size),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("score_stride"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, score_stride),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("dcp_size"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, dcp_size),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("dcp_rank"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, dcp_rank),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("virtual_dummy_block"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, virtual_dummy_block),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("phys_dummy_block"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, phys_dummy_block),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("reuse_owned"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, reuse_owned),
+    ),
+    (
+        "OnecatPooledIndexScoreDesc",
+        Some("weight_scale"),
+        offset_of!(ffi::OnecatPooledIndexScoreDesc, weight_scale),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        None,
+        size_of::<ffi::OnecatNgramGateOffsetsDesc>(),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("kv_fp16"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, kv_fp16),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("kv_bias_fp32"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, kv_bias_fp32),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("gate_w_fp32"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, gate_w_fp32),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("value_w_fp32"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, value_w_fp32),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("offsets_fp32"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, offsets_fp32),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("valid"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, valid),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("hidden_inout_fp32"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, hidden_inout_fp32),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, num_tokens),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("streams"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, streams),
+    ),
+    (
+        "OnecatNgramGateOffsetsDesc",
+        Some("hidden"),
+        offset_of!(ffi::OnecatNgramGateOffsetsDesc, hidden),
+    ),
+    (
         "OnecatMlaDcpTopkCoalDesc",
         None,
         size_of::<ffi::OnecatMlaDcpTopkCoalDesc>(),

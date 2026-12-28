@@ -89,7 +89,7 @@ pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: 
     }
     if matches!(
         model_cfg.family,
-        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop | ModelFamily::HyV4Flash
     ) {
         return tp;
     }

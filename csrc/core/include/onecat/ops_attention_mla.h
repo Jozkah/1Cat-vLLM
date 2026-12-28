@@ -555,6 +555,93 @@ typedef struct OnecatMlaDcpTopkCoalDesc {
 OnecatStatus onecat_attn_mla_index_topk_dcp_coal(
     OnecatComm comm, const OnecatMlaDcpTopkCoalDesc* desc, OnecatStream stream);
 
+// ---- Index with one key for a pool of tokens (kernels/attention/pooled_index.cu) ----
+// Caches are laid out by block: [phys_blocks, block_size, dim] keys of the tokens, and
+// [phys_blocks, block_size / pool, dim] keys of the pools with two scales each. The rotation turns
+// pairs of neighbours in the second half of a key by `cos_sin_cache` ([max_position, 64], 32 cos then
+// 32 sin). Every rank of a DCP group holds the blocks whose number is its own modulo `dcp_size`.
+typedef struct OnecatPooledIndexKeysDesc {
+  const void* k_raw_fp16;       // [num_tokens, dim] projected keys, not normed
+  const void* k_norm_w_fp16;    // [dim] RMSNorm of a token's key
+  const void* value_w_fp16;     // [dim, dim] what a member brings
+  const void* gate_w_fp16;      // [dim, dim] how much of it, by channel (softmax over the members)
+  const void* member_bias_fp16;  // [pool, dim] added to the gate by the member's place
+  const void* pool_norm_w_fp16;  // [dim] RMSNorm of the pool's key
+  const float* cos_sin_cache;
+  void* token_keys_fp16;        // cache
+  int8_t* pool_keys_i8;         // cache
+  float* pool_scales_fp32;      // cache
+  const int32_t* block_table;   // [num_seqs, max_blocks_per_seq]
+  const int32_t* token_to_seq;  // [num_tokens]
+  const int32_t* positions;     // [num_tokens]
+  int32_t num_tokens;
+  int32_t dim;                  // 128
+  int32_t pool;                 // 2 to 8 tokens
+  int32_t max_position;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t dcp_size;
+  int32_t dcp_rank;
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  float norm_eps;
+} OnecatPooledIndexKeysDesc;
+
+// Keeps the keys of the tokens, and makes the key of every pool whose last member is among them.
+OnecatStatus onecat_attn_pooled_index_keys(const OnecatPooledIndexKeysDesc* desc,
+                                           OnecatStream stream);
+
+typedef struct OnecatPooledIndexScoreDesc {
+  const void* q_fp16;           // [num_rows, heads, dim], not rotated
+  const void* weights_fp16;     // [num_rows, heads]
+  const float* cos_sin_cache;
+  const int8_t* pool_keys_i8;
+  const float* pool_scales_fp32;
+  const int32_t* block_table;
+  const int32_t* token_to_seq;
+  const int32_t* positions;
+  const int32_t* seq_lens;      // [num_seqs], for the lists of owned blocks
+  int32_t* owned_lb;            // [num_seqs, max_owned_blocks] this rank's blocks in order
+  int32_t* owned_counts;        // [num_seqs]
+  void* out_scores_fp16;        // [num_rows, score_stride], a column a pool of the owned blocks
+  int32_t* out_last_visible;    // [num_rows] the last token before the row's own pool
+  int32_t num_rows;
+  int32_t num_seqs;
+  int32_t heads;                // up to 32
+  int32_t dim;                  // 128
+  int32_t pool;
+  int32_t max_position;
+  int32_t max_blocks_per_seq;
+  int32_t max_owned_blocks;
+  int32_t block_size;
+  int32_t score_stride;
+  int32_t dcp_size;
+  int32_t dcp_rank;
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  int32_t reuse_owned;          // the lists are those of the step already
+  float weight_scale;
+} OnecatPooledIndexScoreDesc;
+
+// sum over the heads of weight * max(0, query . key) for the pools before the row's own. The best of
+// them come from onecat_attn_mla_index_topk_local with ratio = pool, page_size_comp = block_size /
+// pool and `out_last_visible` as the positions.
+OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* desc,
+                                            OnecatStream stream);
+
+// `pairs` [shards, num_rows, per_shard] from onecat_attn_mla_index_topk_local of every rank. Writes
+// the tokens of the best topk / pool - 1 pools and those of the row's own pool up to the row itself,
+// ascending, -1 behind them: [num_rows, topk].
+OnecatStatus onecat_attn_pooled_index_select(const uint64_t* pairs, const int32_t* positions,
+                                             int32_t* out_tokens, int32_t num_rows, int32_t shards,
+                                             int32_t per_shard, int32_t pool, int32_t topk,
+                                             OnecatStream stream);
+
+// The last `window` positions of a row up to its own, ascending, -1 behind them: [num_rows, topk].
+OnecatStatus onecat_attn_recent_positions(const int32_t* positions, int32_t* out_tokens,
+                                          int32_t num_rows, int32_t window, int32_t topk,
+                                          OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

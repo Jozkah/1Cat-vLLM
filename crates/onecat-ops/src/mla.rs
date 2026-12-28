@@ -11,7 +11,8 @@ use onecat_sys::ffi::{
     OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc,
     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
     OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatPagedLatentWriteDesc, OnecatPooledIndexKeysDesc, OnecatPooledIndexScoreDesc,
+    OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -604,5 +605,71 @@ pub fn attn_mla_index_topk_dcp_coal(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_index_topk_dcp_coal(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Keeps the keys of the step's tokens and makes the key of every pool that is now complete.
+pub fn attn_pooled_index_keys(
+    desc: &OnecatPooledIndexKeysDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_pooled_index_keys(desc, stream) })?;
+    Ok(())
+}
+
+/// Scores the pools before each row's own.
+pub fn attn_pooled_index_score(
+    desc: &OnecatPooledIndexScoreDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_pooled_index_score(desc, stream) })?;
+    Ok(())
+}
+
+/// The tokens of the best pools of all `shards` and of each row's own pool: `[rows, topk]` in
+/// `out`, ascending, -1 behind them. `pairs` holds `per_shard` pools a shard and row.
+pub fn attn_pooled_index_select(
+    pairs: DevicePtr,
+    positions: DevicePtr,
+    out: DeviceMutPtr,
+    rows: i32,
+    (shards, per_shard): (i32, i32),
+    (pool, topk): (i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_pooled_index_select(
+            pairs.as_typed_ptr::<u64>(),
+            positions.as_typed_ptr::<i32>(),
+            out.as_typed_mut_ptr::<i32>(),
+            rows,
+            shards,
+            per_shard,
+            pool,
+            topk,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// The last `window` positions of each row up to its own: `[rows, topk]`, -1 behind them.
+pub fn attn_recent_positions(
+    positions: DevicePtr,
+    out: DeviceMutPtr,
+    rows: i32,
+    (window, topk): (i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_recent_positions(
+            positions.as_typed_ptr::<i32>(),
+            out.as_typed_mut_ptr::<i32>(),
+            rows,
+            window,
+            topk,
+            stream,
+        )
+    })?;
     Ok(())
 }

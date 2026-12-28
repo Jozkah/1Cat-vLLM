@@ -21,6 +21,7 @@ pub enum ModelFamily {
     Gemma4,
     Mistral5,
     MuseGlimmer,
+    HyV4Flash,
 }
 
 impl ModelFamily {
@@ -34,6 +35,7 @@ impl ModelFamily {
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
+            Self::HyV4Flash => "hy_v4_flash",
         }
     }
 }
@@ -94,6 +96,8 @@ pub struct ModelConfig {
     pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub glm_loop: crate::GlmLoopConfig,
+    #[serde(default)]
+    pub hy4: crate::Hy4Config,
     #[serde(default)]
     pub has_dflash2: bool,
     pub family: ModelFamily,
@@ -263,7 +267,7 @@ impl ModelConfig {
             .to_string();
 
         let num_experts = get_usize(text, "num_experts", get_usize(text, "n_routed_experts", 0));
-        let family = detect_family(&architecture, &model_type, num_experts);
+        let family = crate::detect_family::detect_family(&architecture, &model_type, num_experts);
         let arch_lc = architecture.to_ascii_lowercase();
         let mt_lc = model_type.to_ascii_lowercase();
         let is_hybrid_qwen35 = family == ModelFamily::Qwen35Dense
@@ -468,6 +472,11 @@ impl ModelConfig {
             } else {
                 Default::default()
             },
+            hy4: if family == ModelFamily::HyV4Flash {
+                crate::Hy4Config::from_json(text, num_hidden_layers)
+            } else {
+                Default::default()
+            },
             has_dflash2: false,
             family,
             architecture,
@@ -572,43 +581,6 @@ impl ModelConfig {
 
 fn default_dcp_enabled() -> bool {
     true
-}
-
-fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
-    let a = arch.to_ascii_lowercase();
-    let m = model_type.to_ascii_lowercase();
-    if a.contains("mistral5")
-        || m.contains("mistral5")
-        || a.contains("nemochonk")
-        || m.contains("nemochonk")
-    {
-        ModelFamily::Mistral5
-    } else if a.contains("gemma4") || m.contains("gemma4") {
-        ModelFamily::Gemma4
-    } else if a.contains("muse_glimmer")
-        || a.contains("museglimmer")
-        || m.contains("muse_glimmer")
-        || m.contains("museglimmer")
-    {
-        ModelFamily::MuseGlimmer
-    } else if a.contains("qwen4")
-        || m.contains("qwen4")
-        || ((a.contains("qwen3_5")
-            || a.contains("qwen3_6")
-            || m.contains("qwen3_5")
-            || m.contains("qwen3_6"))
-            && num_experts > 0)
-    {
-        ModelFamily::Qwen4Moe
-    } else if a.contains("glm_loop") || a.contains("glmloop") || m.contains("glm_loop") {
-        ModelFamily::GlmLoop
-    } else if a.contains("deepseek") || m.contains("deepseek") {
-        ModelFamily::DeepseekV41
-    } else if a.contains("inkling") || m.contains("inkling") {
-        ModelFamily::Inkling2
-    } else {
-        ModelFamily::Qwen35Dense
-    }
 }
 
 fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
@@ -746,6 +718,7 @@ fn parse_layer_types(
                 "qsa" | "qsa_attention" | "sparse_attention" | "dsa" | "dsa_attention" => {
                     LayerKind::QsaAttention
                 }
+                _ if family == ModelFamily::HyV4Flash => LayerKind::MlaAttention,
                 "mla" | "mla_attention" | "indexed_attention" => LayerKind::MlaAttention,
                 "moe_ffn" | "moe" => LayerKind::MoeFfn,
                 "dense_ffn" | "ffn" | "mlp" => LayerKind::DenseFfn,

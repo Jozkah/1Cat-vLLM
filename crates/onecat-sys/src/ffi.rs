@@ -7314,6 +7314,20 @@ crate::onecat_ffi_dispatch! {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_norm_rows_bf16(
+        rows_bf16: *const u16,
+        head_w_fp32: *const f32,
+        valid: *const i32,
+        out_fp16: *mut c_void,
+        num_tokens: i32,
+        heads: i32,
+        dim: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_gate_offsets_fp32(
+        desc: *const OnecatNgramGateOffsetsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
         desc: *const OnecatNgramGateDesc,
         stream: OnecatStream,
@@ -9423,6 +9437,168 @@ impl Default for OnecatMlaIdxWkWprojDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatPooledIndexKeysDesc {
+    pub k_raw_fp16: *const c_void,
+    pub k_norm_w_fp16: *const c_void,
+    pub value_w_fp16: *const c_void,
+    pub gate_w_fp16: *const c_void,
+    pub member_bias_fp16: *const c_void,
+    pub pool_norm_w_fp16: *const c_void,
+    pub cos_sin_cache: *const f32,
+    pub token_keys_fp16: *mut c_void,
+    pub pool_keys_i8: *mut i8,
+    pub pool_scales_fp32: *mut f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub pool: i32,
+    pub max_position: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub norm_eps: f32,
+}
+
+impl Default for OnecatPooledIndexKeysDesc {
+    fn default() -> Self {
+        Self {
+            k_raw_fp16: std::ptr::null(),
+            k_norm_w_fp16: std::ptr::null(),
+            value_w_fp16: std::ptr::null(),
+            gate_w_fp16: std::ptr::null(),
+            member_bias_fp16: std::ptr::null(),
+            pool_norm_w_fp16: std::ptr::null(),
+            cos_sin_cache: std::ptr::null(),
+            token_keys_fp16: std::ptr::null_mut(),
+            pool_keys_i8: std::ptr::null_mut(),
+            pool_scales_fp32: std::ptr::null_mut(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            dim: 0,
+            pool: 0,
+            max_position: 0,
+            max_blocks_per_seq: 0,
+            block_size: 0,
+            dcp_size: 0,
+            dcp_rank: 0,
+            virtual_dummy_block: 0,
+            phys_dummy_block: 0,
+            norm_eps: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPooledIndexScoreDesc {
+    pub q_fp16: *const c_void,
+    pub weights_fp16: *const c_void,
+    pub cos_sin_cache: *const f32,
+    pub pool_keys_i8: *const i8,
+    pub pool_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub seq_lens: *const i32,
+    pub owned_lb: *mut i32,
+    pub owned_counts: *mut i32,
+    pub out_scores_fp16: *mut c_void,
+    pub out_last_visible: *mut i32,
+    pub num_rows: i32,
+    pub num_seqs: i32,
+    pub heads: i32,
+    pub dim: i32,
+    pub pool: i32,
+    pub max_position: i32,
+    pub max_blocks_per_seq: i32,
+    pub max_owned_blocks: i32,
+    pub block_size: i32,
+    pub score_stride: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+    pub phys_dummy_block: i32,
+    pub reuse_owned: i32,
+    pub weight_scale: f32,
+}
+
+impl Default for OnecatPooledIndexScoreDesc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            weights_fp16: std::ptr::null(),
+            cos_sin_cache: std::ptr::null(),
+            pool_keys_i8: std::ptr::null(),
+            pool_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            seq_lens: std::ptr::null(),
+            owned_lb: std::ptr::null_mut(),
+            owned_counts: std::ptr::null_mut(),
+            out_scores_fp16: std::ptr::null_mut(),
+            out_last_visible: std::ptr::null_mut(),
+            num_rows: 0,
+            num_seqs: 0,
+            heads: 0,
+            dim: 0,
+            pool: 0,
+            max_position: 0,
+            max_blocks_per_seq: 0,
+            max_owned_blocks: 0,
+            block_size: 0,
+            score_stride: 0,
+            dcp_size: 0,
+            dcp_rank: 0,
+            virtual_dummy_block: 0,
+            phys_dummy_block: 0,
+            reuse_owned: 0,
+            weight_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatNgramGateOffsetsDesc {
+    pub kv_fp16: *const c_void,
+    pub kv_bias_fp32: *const f32,
+    pub gate_w_fp32: *const f32,
+    pub value_w_fp32: *const f32,
+    pub offsets_fp32: *const f32,
+    pub valid: *const i32,
+    pub hidden_inout_fp32: *mut f32,
+    pub num_tokens: i32,
+    pub streams: i32,
+    pub hidden: i32,
+}
+
+impl Default for OnecatNgramGateOffsetsDesc {
+    fn default() -> Self {
+        Self {
+            kv_fp16: std::ptr::null(),
+            kv_bias_fp32: std::ptr::null(),
+            gate_w_fp32: std::ptr::null(),
+            value_w_fp32: std::ptr::null(),
+            offsets_fp32: std::ptr::null(),
+            valid: std::ptr::null(),
+            hidden_inout_fp32: std::ptr::null_mut(),
+            num_tokens: 0,
+            streams: 0,
+            hidden: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMlaDcpTopkCoalDesc {
     pub scores_fp16: *const c_void,
     pub token_to_seq: *const i32,
@@ -9745,6 +9921,33 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_idx_wk_wproj_fused_fp8(
         desc: *const OnecatMlaIdxWkWprojDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_pooled_index_keys(
+        desc: *const OnecatPooledIndexKeysDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_pooled_index_score(
+        desc: *const OnecatPooledIndexScoreDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_pooled_index_select(
+        pairs: *const u64,
+        positions: *const i32,
+        out_tokens: *mut i32,
+        num_rows: i32,
+        shards: i32,
+        per_shard: i32,
+        pool: i32,
+        topk: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_recent_positions(
+        positions: *const i32,
+        out_tokens: *mut i32,
+        num_rows: i32,
+        window: i32,
+        topk: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_topk_dcp_coal(

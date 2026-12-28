@@ -90,7 +90,7 @@ impl SM70ExecutionPlan {
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if matches!(
             model_cfg.family,
-            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop | ModelFamily::HyV4Flash
         ) && tp_size > 1
             && tp_size.is_power_of_two()
             && tp_size <= 8
@@ -495,7 +495,7 @@ impl SM70ExecutionPlan {
                 }
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
-            ModelFamily::GlmLoop => "flash_v100_mla_dcp_latent576_sm70",
+            ModelFamily::GlmLoop | ModelFamily::HyV4Flash => "flash_v100_mla_dcp_latent576_sm70",
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {
@@ -656,7 +656,7 @@ impl SM70ExecutionPlan {
             estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
         let has_ple_mmap = matches!(
             model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Gemma4
+            ModelFamily::Qwen4Moe | ModelFamily::Gemma4 | ModelFamily::HyV4Flash
         );
         let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {

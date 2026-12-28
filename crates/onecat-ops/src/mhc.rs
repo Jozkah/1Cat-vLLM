@@ -5,7 +5,7 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatHcCollapseExpandDesc, OnecatHcMixesDesc, OnecatHcTransitionDesc, OnecatNgramGateDesc,
-    OnecatStream,
+    OnecatNgramGateOffsetsDesc, OnecatStream,
 };
 use onecat_sys::{Comm, check, ffi};
 
@@ -207,5 +207,39 @@ pub fn tensor_add_fp32_fp16(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// Rows `(heads, dim)` a token in BF16, each divided by its RMS and scaled by its head's weights.
+pub fn ngram_embed_norm_rows_bf16(
+    rows_bf16: DevicePtr,
+    head_w_fp32: DevicePtr,
+    valid: DevicePtr,
+    out_fp16: DeviceMutPtr,
+    num_tokens: i32,
+    (heads, dim): (i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_ngram_embed_norm_rows_bf16(
+            rows_bf16.as_typed_ptr::<u16>(),
+            head_w_fp32.as_typed_ptr::<f32>(),
+            valid.as_typed_ptr::<i32>(),
+            out_fp16.as_mut_ptr(),
+            num_tokens,
+            heads,
+            dim,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Adds each token's n-gram value to its streams, through a gate with offsets by stream and channel.
+pub fn ngram_embed_gate_offsets_fp32(
+    desc: &OnecatNgramGateOffsetsDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_ngram_embed_gate_offsets_fp32(desc, stream) })?;
     Ok(())
 }

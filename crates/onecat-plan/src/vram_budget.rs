@@ -686,6 +686,9 @@ fn compute_generic_vram_budget(
             prefix_ratio,
         );
         (kv_cache_bytes, 0u64, bpb, slots)
+    } else if model_cfg.family == ModelFamily::HyV4Flash {
+        let bytes = block_size * model_cfg.hy4.token_bytes() as u64;
+        (kv_cache_bytes, 0, bytes.div_ceil(dcp_div), 0)
     } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
         let global_main = (local_full_layers / 6).max(1);
         let swa_main = local_full_layers.saturating_sub(global_main);
