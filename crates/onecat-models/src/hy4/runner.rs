@@ -11,11 +11,12 @@ use onecat_ops::mem::{self as ops_mem, stream_sync};
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
-use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, GraphCache, OnecatStream, Session};
 
-use crate::{GraphCaptureDims, ModelRunner, StepInput};
+use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::ffn::Flow;
+use super::ngram::Tokens;
 use super::{Hy4Rank, at, at_mut};
 
 impl Hy4Rank {
@@ -84,23 +85,10 @@ impl Hy4Rank {
         )?;
         Ok(self.lm_head.logits_ptr())
     }
-}
 
-impl ModelRunner for Hy4Rank {
-    fn prepare_step(
-        &mut self,
-        _sess: &Session,
-        input: &StepInput,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if let Some(n) = &mut self.ngram {
-            n.prepare(input, input.num_tokens as usize, stream)?;
-        }
-        self.step_io.upload_step(input, |s| s, stream)
-    }
-
-    fn forward_prepared(
-        &mut self,
+    /// All layers and the logits of the rows in `logit_token_indices`, or of all.
+    pub(super) fn pass(
+        &self,
         sess: &Session,
         comm: Option<&Comm>,
         dims: GraphCaptureDims,
@@ -125,10 +113,44 @@ impl ModelRunner for Hy4Rank {
             }
             let of_layer = (layer, cache);
             self.run_attention((sess, comm), &mut flow, of_layer, dims, lists_done, stream)?;
-            lists_done |= layer.attn.index.is_some();
+            if layer.attn.index.is_some() {
+                lists_done = true;
+                self.keep_picks(l, rows, logit_token_indices, stream)?;
+            }
             self.run_ffn(sess, comm, &mut flow, layer, rows, stream)?;
         }
         self.head(sess, &mut flow, rows, logit_token_indices, stream)
+    }
+
+    /// The longest cached context that a recorded graph takes.
+    pub(super) fn graph_most(&self) -> i32 {
+        let cached = self.shape.kv_blocks * self.shape.block as usize;
+        cached.min(self.shape.max_context as usize) as i32
+    }
+}
+
+impl ModelRunner for Hy4Rank {
+    fn prepare_step(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(n) = &mut self.ngram {
+            n.prepare(&Tokens::of(input), input.num_tokens as usize, stream)?;
+        }
+        self.step_io.upload_step(input, |s| s, stream)
+    }
+
+    fn forward_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.pass(sess, comm, dims, logit_token_indices, stream)
     }
 
     fn prepare_graph_capture(
@@ -138,7 +160,7 @@ impl ModelRunner for Hy4Rank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         let (dummy, block) = (self.shape.dummy_block, self.shape.block);
-        let most = self.graph_max_kv_len();
+        let most = self.graph_most();
         self.step_io
             .prepare_decode_graph_capture(bucket_size, dummy, block, 0, most, stream)
     }
@@ -151,7 +173,7 @@ impl ModelRunner for Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         if let Some(n) = &mut self.ngram {
-            n.prepare(input, bucket_size, stream)?;
+            n.prepare(&Tokens::of(input), bucket_size, stream)?;
         }
         let (dummy, block) = (self.shape.dummy_block, self.shape.block);
         self.step_io
@@ -230,8 +252,7 @@ impl ModelRunner for Hy4Rank {
     }
 
     fn graph_max_kv_len(&self) -> i32 {
-        let cached = self.shape.kv_blocks * self.shape.block as usize;
-        cached.min(self.shape.max_context as usize) as i32
+        self.graph_most()
     }
 
     fn usable_kv_blocks(&self) -> usize {
@@ -245,5 +266,116 @@ impl ModelRunner for Hy4Rank {
 
     fn accel_profile(&self) -> Option<&onecat_plan::AccelerationProfile> {
         Some(&self.accel)
+    }
+
+    fn has_mtp(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    fn mtp_steps(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.steps)
+    }
+
+    fn mtp_max_batch(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.seqs)
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        if let Some(d) = &mut self.draft {
+            d.capture_steps = k.clamp(1, d.steps);
+        }
+    }
+
+    fn prepare_mtp_draft_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.round_capture(bucket_size, stream).map(|_| ())
+    }
+
+    fn forward_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.draft_recorded((sess, comm), self.round_dims(bucket_size), stream)
+    }
+
+    fn prepare_mtp_verify_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.round_capture(bucket_size, stream).map(|_| ())
+    }
+
+    fn forward_mtp_verify_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let dims = self.round_dims(bucket_size);
+        self.pass(sess, comm, dims, None, stream).map(|_| ())
+    }
+
+    fn prepare_mtp_sync_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The sync is a few copies, which run without a graph. A graph must not be empty.
+    fn forward_mtp_sync_prepared(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_mem::memset_async(at_mut(&self.lm_head.d_verify_tokens, 0), 0, 4, stream)
+    }
+
+    fn mtp_prefill_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        input: &StepInput,
+        _sampled_tokens: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.draft_prefill_sync(input, stream)
+    }
+
+    fn execute_mtp_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.draft_round((sess, comm), graph_cache, round, bucket_size, stream)
+    }
+
+    fn execute_mtp_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.draft_sync(sync, stream)
     }
 }

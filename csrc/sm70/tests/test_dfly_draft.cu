@@ -33,14 +33,14 @@ void judge(const char* what, int n, double off, double most) { const bool good =
 int main() {
   OnecatSession sess; OnecatStream st; ST(onecat_session_create(0, &sess)); ST(onecat_stream_create(sess, 0, &st)); OK(cudaSetDevice(0));
   for (int n : {1, 3, 8}) {
-    const auto token = noise(size_t(n) * H, 0.f, 1.f, 1), mask = noise(H, 0.f, 1.f, 2), fused = noise(size_t(n) * H, 0.f, 0.5f, 3);
+    const auto emb = noise(size_t(n) * W * H, 0.f, 1.f, 1), fused = noise(size_t(n) * H, 0.f, 0.5f, 3);
     std::vector<float> gates(3 * H); { std::mt19937 g(4); std::normal_distribution<float> d(0.3f, 0.2f); for (auto& x : gates) x = d(g); }
     {
       OnecatDflyBlockDesc d{}; const size_t all = size_t(n) * W * H; half* out = up(std::vector<half>(all)); double off = 0;
-      d.token_emb_fp16 = up(token); d.mask_emb_fp16 = up(mask); d.fused_fp16 = up(fused); d.gates_fp32 = up(gates); d.out_fp16 = out; d.num_seqs = n; d.width = W; d.fused_slots = 3; d.hidden_size = H;
+      d.emb_fp16 = up(emb); d.fused_fp16 = up(fused); d.gates_fp32 = up(gates); d.out_fp16 = out; d.num_seqs = n; d.width = W; d.fused_slots = 3; d.hidden_size = H;
       ST(onecat_dfly_block_fp16(&d, st)); const auto got = down(out, all);
       for (int s = 0; s < n; ++s) for (int j = 0; j < W; ++j) for (int i = 0; i < H; ++i) {
-        const double want = __half2float(j ? mask[i] : token[size_t(s) * H + i]) + (j < 3 ? double(__half2float(fused[size_t(s) * H + i])) * gates[j * H + i] : 0.0);
+        const double want = __half2float(emb[(size_t(s) * W + j) * H + i]) + (j < 3 ? double(__half2float(fused[size_t(s) * H + i])) * gates[j * H + i] : 0.0);
         off = std::max(off, std::fabs(want - __half2float(got[(size_t(s) * W + j) * H + i]))); }
       judge("block input", n, off, 2e-3);
     }
@@ -63,6 +63,14 @@ int main() {
         double sum = 0; for (int i = 0; i < INNER; ++i) { const double g = __half2float(gate_up[(size_t(s) * 2) * INNER + i]); sum += g / (1 + std::exp(-g)) * __half2float(gate_up[(size_t(s) * 2 + 1) * INNER + i]) * __half2float(w[size_t(r) * LD + INNER + i]); }
         off = std::max(off, std::fabs(sum * scale - __half2float(got[size_t(s) * RANK + r]))); }
       judge("correction", n, off, 3e-3);
+    }
+    {
+      const int topk = 2048, places = 11; std::vector<int> picks(size_t(places) * topk), slots(n), pos(size_t(n) * W); for (size_t i = 0; i < picks.size(); ++i) picks[i] = int(i * 7 % 100003);
+      for (int s = 0; s < n; ++s) { slots[s] = (s * 5 + 3) % places; for (int j = 0; j < W; ++j) pos[size_t(s) * W + j] = 5000 + 100 * s + j; }
+      int* out = up(std::vector<int>(size_t(n) * W * topk, 9)); ST(onecat_attn_draft_lists(up(picks), up(slots), up(pos), out, n, W, topk, st)); const auto got = down(out, size_t(n) * W * topk); long wrong = 0;
+      for (int s = 0; s < n; ++s) for (int j = 0; j < W; ++j) for (int i = 0; i < topk; ++i) {
+        const int own = i - (topk - W), want = own < 0 ? picks[size_t(slots[s]) * topk + i] : own <= j ? pos[size_t(s) * W + own] : -1; wrong += got[(size_t(s) * W + j) * topk + i] != want; }
+      judge("lists, wrong places", n, double(wrong), 0.5);
     }
   }
   std::puts(fails ? "FAILED" : "PASSED"); return fails != 0;

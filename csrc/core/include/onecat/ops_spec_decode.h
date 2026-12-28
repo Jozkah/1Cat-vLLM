@@ -442,8 +442,7 @@ OnecatStatus onecat_spec_markov_vocab_argmax(
 
 // A DFly drafter's steps: the block's input, what a position's correction reads, and the correction.
 typedef struct OnecatDflyBlockDesc {
-  const void* token_emb_fp16;  // [num_seqs, hidden_size] of the last tokens
-  const void* mask_emb_fp16;  // [hidden_size]
+  const void* emb_fp16;  // [num_seqs, width, hidden_size]: the last token, then masks
   const void* fused_fp16;  // [num_seqs, hidden_size]
   const float* gates_fp32;  // [fused_slots, hidden_size]
   void* out_fp16;  // [num_seqs, width, hidden_size]

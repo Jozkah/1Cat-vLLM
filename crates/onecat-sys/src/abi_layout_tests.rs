@@ -13789,13 +13789,8 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatDflyBlockDesc",
-        Some("token_emb_fp16"),
-        offset_of!(ffi::OnecatDflyBlockDesc, token_emb_fp16),
-    ),
-    (
-        "OnecatDflyBlockDesc",
-        Some("mask_emb_fp16"),
-        offset_of!(ffi::OnecatDflyBlockDesc, mask_emb_fp16),
+        Some("emb_fp16"),
+        offset_of!(ffi::OnecatDflyBlockDesc, emb_fp16),
     ),
     (
         "OnecatDflyBlockDesc",

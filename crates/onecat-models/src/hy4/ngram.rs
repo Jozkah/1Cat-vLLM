@@ -35,6 +35,31 @@ struct Table {
     buckets: Vec<(u64, u64)>,
 }
 
+/// The tokens of a pass, sequence after sequence, and where they lie in the cache.
+pub(super) struct Tokens<'a> {
+    pub(super) ids: &'a [i32],
+    pub(super) positions: &'a [i32],
+    pub(super) slots: &'a [i32],
+    /// First row of every sequence, and the number of rows.
+    pub(super) starts: &'a [i32],
+    pub(super) table: &'a [i32],
+    pub(super) stride: usize,
+}
+
+impl<'a> Tokens<'a> {
+    pub(super) fn of(input: &'a StepInput) -> Self {
+        let rows = input.num_tokens as usize;
+        Self {
+            ids: &input.token_ids[..rows],
+            positions: &input.positions,
+            slots: &input.slot_mapping,
+            starts: &input.query_start_loc[..=input.num_seqs as usize],
+            table: &input.block_table,
+            stride: input.max_blocks_per_seq as usize,
+        }
+    }
+}
+
 pub(super) struct NgramHost {
     layers: Vec<usize>,
     tables: Vec<Table>,
@@ -156,9 +181,9 @@ impl NgramHost {
 
     /// Hash numbers of every token of the step and of the `order - 1` before it, and whether the token
     /// has one itself. Keeps the step's tokens for the steps to come.
-    fn numbers(&mut self, input: &StepInput, order: usize) -> (Vec<u64>, Vec<bool>) {
-        let (rows, stride) = (input.num_tokens as usize, input.max_blocks_per_seq as usize);
-        for (&slot, &token) in input.slot_mapping[..rows].iter().zip(&input.token_ids) {
+    fn numbers(&mut self, step: &Tokens, order: usize) -> (Vec<u64>, Vec<bool>) {
+        let (rows, stride) = (step.ids.len(), step.stride);
+        for (&slot, &token) in step.slots.iter().zip(step.ids) {
             if let Some(s) = usize::try_from(slot)
                 .ok()
                 .and_then(|s| self.seen.get_mut(s))
@@ -168,15 +193,14 @@ impl NgramHost {
         }
         let mut numbers = Vec::with_capacity(rows * order);
         let mut known = Vec::with_capacity(rows);
-        for seq in 0..input.num_seqs as usize {
-            let table = &input.block_table[seq * stride..][..stride];
-            let span = input.query_start_loc[seq] as usize..input.query_start_loc[seq + 1] as usize;
-            for i in span {
-                let own = self.number(input.token_ids[i]);
+        for (seq, span) in step.starts.windows(2).enumerate() {
+            let table = &step.table[seq * stride..][..stride];
+            for i in span[0] as usize..span[1] as usize {
+                let own = self.number(step.ids[i]);
                 known.push(own.is_some());
                 numbers.push(own.unwrap_or(self.pad));
                 for back in 1..order {
-                    let before = usize::try_from(input.positions[i])
+                    let before = usize::try_from(step.positions[i])
                         .ok()
                         .and_then(|p| p.checked_sub(back))
                         .and_then(|p| Some((*table.get(p / self.block)?, p % self.block)))
@@ -194,16 +218,16 @@ impl NgramHost {
     /// of which the ones behind the step's tokens add nothing.
     pub(super) fn prepare(
         &mut self,
-        input: &StepInput,
+        step: &Tokens,
         padded: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         if self.pending {
             self.copied.sync()?;
         }
-        let tokens = input.num_tokens as usize;
+        let tokens = step.ids.len();
         let order = self.tables.first().map_or(1, |t| t.multipliers.len());
-        let (numbers, known) = self.numbers(input, order);
+        let (numbers, known) = self.numbers(step, order);
         let valid = &mut self.valid.as_mut_slice()[..padded.max(tokens)];
         valid.fill(0);
         for (v, k) in valid.iter_mut().zip(&known) {
@@ -334,8 +358,8 @@ mod tests {
         let mut ids = Vec::new();
         row_ids(&table, 2, &[7, 11, 13], &mut ids);
         let _ = fs::remove_file(&dir);
-        let two = 7u64 * 81_853_575_799_317 ^ 11 * 39_690_085_502_883;
-        let three = two ^ 13 * 24_229_915_018_165;
+        let two = (7u64 * 81_853_575_799_317) ^ (11 * 39_690_085_502_883);
+        let three = two ^ (13 * 24_229_915_018_165);
         assert_eq!(
             ids,
             [

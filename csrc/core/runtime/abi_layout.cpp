@@ -1531,7 +1531,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatNgramGateOffsetsDesc, hidden_inout_fp32), ONECAT_ABI_FIELD(OnecatNgramGateOffsetsDesc, num_tokens),
     ONECAT_ABI_FIELD(OnecatNgramGateOffsetsDesc, streams), ONECAT_ABI_FIELD(OnecatNgramGateOffsetsDesc, hidden),
     ONECAT_ABI_SIZE(OnecatDflyBlockDesc),
-    ONECAT_ABI_FIELD(OnecatDflyBlockDesc, token_emb_fp16), ONECAT_ABI_FIELD(OnecatDflyBlockDesc, mask_emb_fp16),
+    ONECAT_ABI_FIELD(OnecatDflyBlockDesc, emb_fp16),
     ONECAT_ABI_FIELD(OnecatDflyBlockDesc, fused_fp16), ONECAT_ABI_FIELD(OnecatDflyBlockDesc, gates_fp32),
     ONECAT_ABI_FIELD(OnecatDflyBlockDesc, out_fp16), ONECAT_ABI_FIELD(OnecatDflyBlockDesc, num_seqs),
     ONECAT_ABI_FIELD(OnecatDflyBlockDesc, width), ONECAT_ABI_FIELD(OnecatDflyBlockDesc, fused_slots),

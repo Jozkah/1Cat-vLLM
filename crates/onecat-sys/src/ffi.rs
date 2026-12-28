@@ -9666,8 +9666,7 @@ impl Default for OnecatNgramGateOffsetsDesc {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatDflyBlockDesc {
-    pub token_emb_fp16: *const c_void,
-    pub mask_emb_fp16: *const c_void,
+    pub emb_fp16: *const c_void,
     pub fused_fp16: *const c_void,
     pub gates_fp32: *const f32,
     pub out_fp16: *mut c_void,
@@ -9680,8 +9679,7 @@ pub struct OnecatDflyBlockDesc {
 impl Default for OnecatDflyBlockDesc {
     fn default() -> Self {
         Self {
-            token_emb_fp16: std::ptr::null(),
-            mask_emb_fp16: std::ptr::null(),
+            emb_fp16: std::ptr::null(),
             fused_fp16: std::ptr::null(),
             gates_fp32: std::ptr::null(),
             out_fp16: std::ptr::null_mut(),
@@ -10149,6 +10147,16 @@ crate::onecat_ffi_dispatch! {
         shards: i32,
         per_shard: i32,
         pool: i32,
+        topk: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_draft_lists(
+        picks: *const i32,
+        slots: *const i32,
+        positions: *const i32,
+        out_tokens: *mut i32,
+        num_seqs: i32,
+        width: i32,
         topk: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;

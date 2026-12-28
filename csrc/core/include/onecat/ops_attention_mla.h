@@ -652,6 +652,13 @@ OnecatStatus onecat_attn_recent_positions(const int32_t* positions, int32_t* out
                                           int32_t num_rows, int32_t window, int32_t topk,
                                           OnecatStream stream);
 
+// What a drafter's block reads, [num_seqs * width, topk]: the first topk - width of the tokens that were
+// picked for its sequence ([slots, topk]), then the block's own positions up to the row's, then -1.
+OnecatStatus onecat_attn_draft_lists(const int32_t* picks, const int32_t* slots,
+                                     const int32_t* positions, int32_t* out_tokens,
+                                     int32_t num_seqs, int32_t width, int32_t topk,
+                                     OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

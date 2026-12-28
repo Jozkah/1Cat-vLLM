@@ -158,7 +158,7 @@ impl Hy4Rank {
     }
 
     /// This rank's part of an MLP's output, into `s.out`.
-    fn mlp(
+    pub(super) fn mlp(
         &self,
         sess: &Session,
         mlp: &Mlp,

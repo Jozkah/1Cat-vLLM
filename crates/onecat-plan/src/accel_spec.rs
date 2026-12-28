@@ -216,6 +216,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
+            "draft.fuse.proj.weight" => has_mtp_fc = true,
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
@@ -639,10 +640,7 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
-        ModelFamily::HyV4Flash => (
-            AccelDecision::fallback(SpecAccelPolicy::None, "no drafter for this family yet"),
-            0,
-        ),
+        ModelFamily::HyV4Flash => crate::hy4_config::drafting(drafter.has_mtp, k, n_layers),
         ModelFamily::Gemma4 if drafter.has_mtp => {
             let mk = k.min(5);
             let mode = spec_mode_label(config, model_cfg, mk);

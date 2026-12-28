@@ -32,6 +32,8 @@ pub(super) struct Index {
 
 pub(super) struct Attention {
     pub(super) heads: i32,
+    /// Which of the two rotations it has.
+    pub(super) sparse: bool,
     pub(super) q_a: LinearWeight,
     pub(super) q_norm: DevicePtr,
     pub(super) q_b: LinearWeight,
@@ -99,7 +101,12 @@ pub(super) fn mix(arena: &WeightArena, name: &str, width: usize) -> Result<Mix> 
     })
 }
 
-fn linear(arena: &WeightArena, name: &str, rows: usize, cols: usize) -> Result<LinearWeight> {
+pub(super) fn linear(
+    arena: &WeightArena,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearWeight> {
     let w = LinearWeight::resolve(arena, name)?;
     if w.out_features() != rows as i32 {
         bail!(
@@ -135,44 +142,55 @@ fn index(arena: &WeightArena, name: &str, cfg: &ModelConfig) -> Result<Index> {
     })
 }
 
+/// The attention of layer `name` with `heads` heads on this rank. `picks`: the index, if it has one.
+pub(super) fn attention(
+    arena: &WeightArena,
+    name: &str,
+    cfg: &ModelConfig,
+    (heads, sparse): (usize, bool),
+    picks: Option<Index>,
+) -> Result<Attention> {
+    let (c, hidden, a) = (&cfg.hy4, cfg.hidden_size, format!("{name}.self_attn"));
+    let (nope, value) = (NOPE as usize, VALUE as usize);
+    let (latent, row, per_head) = (c.kv_lora_rank, c.kv_row(), nope + ROPE as usize);
+    let part = |n: &str, rows: usize, cols: usize| linear(arena, &format!("{a}.{n}"), rows, cols);
+    let of = |n: &str, shape: &[usize]| tensor(arena, &format!("{a}.{n}"), shape);
+    Ok(Attention {
+        heads: heads as i32,
+        sparse,
+        q_a: part("q_a_proj", c.q_lora_rank, hidden)?,
+        q_norm: of("q_a_layernorm.weight", &[c.q_lora_rank])?,
+        q_b: part("q_b_proj", heads * per_head, c.q_lora_rank)?,
+        kv_a: part("kv_a_proj_with_mqa", row, hidden)?,
+        kv_norm: of("kv_a_layernorm.weight", &[latent])?,
+        w_uk: of("w_uk.weight", &[heads, latent, nope])?,
+        w_uv: of("w_uv.weight", &[heads, value, latent])?,
+        sink: of("sink", &[heads])?,
+        gate: part("out_gate", heads * value, hidden)?,
+        out: part("o_proj", hidden, heads * value)?,
+        out_norm: of("post_proj_norm.weight", &[hidden])?,
+        index: picks,
+    })
+}
+
+pub(super) fn mlp(arena: &WeightArena, name: &str, hidden: usize, inner: usize) -> Result<Mlp> {
+    Ok(Mlp {
+        gate_up: linear(arena, &format!("{name}.gate_up_proj"), 2 * inner, hidden)?,
+        down: linear(arena, &format!("{name}.down_proj"), hidden, inner)?,
+    })
+}
+
 pub(super) fn layers(arena: &WeightArena, cfg: &ModelConfig, tp: usize) -> Result<Vec<Layer>> {
     let (c, hidden) = (&cfg.hy4, cfg.hidden_size);
-    let (nope, value) = (NOPE as usize, VALUE as usize);
     (0..cfg.num_hidden_layers)
         .map(|l| {
             let p = format!("layers.{l}");
-            let a = format!("{p}.self_attn");
-            let heads = c.heads(l) / tp;
-            let per_head = nope + ROPE as usize;
-            let (latent, row) = (c.kv_lora_rank, c.kv_row());
-            let attn = Attention {
-                heads: heads as i32,
-                q_a: linear(arena, &format!("{a}.q_a_proj"), c.q_lora_rank, hidden)?,
-                q_norm: tensor(
-                    arena,
-                    &format!("{a}.q_a_layernorm.weight"),
-                    &[c.q_lora_rank],
-                )?,
-                q_b: linear(
-                    arena,
-                    &format!("{a}.q_b_proj"),
-                    heads * per_head,
-                    c.q_lora_rank,
-                )?,
-                kv_a: linear(arena, &format!("{a}.kv_a_proj_with_mqa"), row, hidden)?,
-                kv_norm: tensor(arena, &format!("{a}.kv_a_layernorm.weight"), &[latent])?,
-                w_uk: tensor(arena, &format!("{a}.w_uk.weight"), &[heads, latent, nope])?,
-                w_uv: tensor(arena, &format!("{a}.w_uv.weight"), &[heads, value, latent])?,
-                sink: tensor(arena, &format!("{a}.sink"), &[heads])?,
-                gate: linear(arena, &format!("{a}.out_gate"), heads * value, hidden)?,
-                out: linear(arena, &format!("{a}.o_proj"), hidden, heads * value)?,
-                out_norm: tensor(arena, &format!("{a}.post_proj_norm.weight"), &[hidden])?,
-                index: if c.is_sparse(l) {
-                    Some(index(arena, &format!("{a}.indexer"), cfg)?)
-                } else {
-                    None
-                },
+            let picks = if c.is_sparse(l) {
+                Some(index(arena, &format!("{p}.self_attn.indexer"), cfg)?)
+            } else {
+                None
             };
+            let attn = attention(arena, &p, cfg, (c.heads(l) / tp, c.is_sparse(l)), picks)?;
             let m = format!("{p}.mlp");
             let dense = l < c.dense_layers;
             let (at, inner) = if dense {
@@ -215,10 +233,7 @@ pub(super) fn layers(arena: &WeightArena, cfg: &ModelConfig, tp: usize) -> Resul
                     &format!("{p}.post_attention_layernorm.weight"),
                     &[hidden],
                 )?,
-                mlp: Mlp {
-                    gate_up: linear(arena, &format!("{at}.gate_up_proj"), 2 * inner, hidden)?,
-                    down: linear(arena, &format!("{at}.down_proj"), hidden, inner)?,
-                },
+                mlp: mlp(arena, &at, hidden, inner)?,
                 experts,
                 ffn_out_norm: tensor(arena, &format!("{m}.out_norm.weight"), &[hidden])?,
                 ngram,

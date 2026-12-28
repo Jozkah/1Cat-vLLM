@@ -17,16 +17,14 @@ using onecat::sm70::check_kernel_launch;
 
 constexpr int32_t kMostInner = 3072, kMostRank = 256;
 
-// Row j of a sequence: its token's embedding (j = 0) or the mask's, plus the gated fusion in the first rows.
+// Adds the gated fusion to the first rows of every sequence.
 __global__ __launch_bounds__(256) void dfly_block_kernel(OnecatDflyBlockDesc d) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   const int64_t h = d.hidden_size;
   if (i >= static_cast<int64_t>(d.num_seqs) * d.width * h) return;
   const int64_t row = i / h, col = i - row * h, seq = row / d.width;
   const int32_t j = static_cast<int32_t>(row - seq * d.width);
-  const __half* token = static_cast<const __half*>(d.token_emb_fp16);
-  float v = __half2float(j == 0 ? token[seq * h + col]
-                                : static_cast<const __half*>(d.mask_emb_fp16)[col]);
+  float v = __half2float(static_cast<const __half*>(d.emb_fp16)[i]);
   if (j < d.fused_slots) {
     v += __half2float(static_cast<const __half*>(d.fused_fp16)[seq * h + col]) *
          d.gates_fp32[j * h + col];
@@ -99,7 +97,7 @@ extern "C" {
 
 OnecatStatus onecat_dfly_block_fp16(const OnecatDflyBlockDesc* desc, OnecatStream stream) {
   const char* what = "onecat_dfly_block_fp16";
-  if (!desc || !desc->token_emb_fp16 || !desc->mask_emb_fp16 || !desc->fused_fp16 ||
+  if (!desc || !desc->emb_fp16 || !desc->fused_fp16 ||
       !desc->gates_fp32 || !desc->out_fp16 || desc->num_seqs < 0 || desc->width <= 0 ||
       desc->fused_slots < 0 || desc->hidden_size <= 0) {
     return refuse(what);

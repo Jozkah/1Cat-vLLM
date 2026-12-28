@@ -17,6 +17,7 @@ use crate::blocks::{
     default_graph_headroom_bytes, query_live_kv_budget,
 };
 
+use super::draft::{Drafter, MOST_SEQS};
 use super::ngram::NgramHost;
 use super::weights;
 use super::{
@@ -57,6 +58,13 @@ impl Hy4Rank {
         let block = plan.block_size.max(16);
         let max_position = plan.max_context.max(4096);
 
+        let steps = plan.mtp_steps;
+        let of_round = if steps > 0 {
+            max_batch.min(MOST_SEQS) * (steps + 1)
+        } else {
+            0
+        };
+
         let mut embed = VocabParallelEmbed::resolve_from_arena(
             &arena,
             "embed_tokens.weight",
@@ -66,7 +74,8 @@ impl Hy4Rank {
             tp,
         )?;
         embed.alloc_scratch(sess, tokens, stream)?;
-        let lm_head = lm_head(sess, &arena, model, plan, rank, max_batch, stream)?;
+        let rows = max_batch.max(of_round);
+        let lm_head = lm_head(sess, &arena, model, plan, rank, rows, stream)?;
         let mut layers = weights::layers(&arena, model, tp)?;
         let experts = || layers.iter().filter_map(|l| l.experts.as_ref());
         let bytes = experts().map(|e| e.experts.arrange_bytes()).max();
@@ -93,7 +102,7 @@ impl Hy4Rank {
             &StepStagingConfig {
                 max_step_tokens: tokens,
                 max_batch,
-                max_pad_tokens: max_batch,
+                max_pad_tokens: max_batch.max(of_round),
                 max_blocks_per_seq_cap: plan.max_context.div_ceil(block).max(64),
                 dummy_kv_block: 0,
                 dummy_state_slot: 0,
@@ -133,6 +142,7 @@ impl Hy4Rank {
             places: max_batch,
         };
         let s = scratch(sess, model, &shape, tokens, max_batch, stream)?;
+        let draft = Drafter::open(sess, &arena, model, (tp, steps, max_batch), stream)?;
         ops_mem::stream_sync(stream)?;
 
         // The caches get what is left.
@@ -201,6 +211,7 @@ impl Hy4Rank {
                 cache_mb = live.avail_bytes >> 20,
                 bytes_per_token = cfg.token_bytes() / dcp,
                 step_tokens = tokens,
+                drafts = draft.as_ref().map_or(0, |d| d.steps),
                 places = plan.max_concurrency,
                 "initialized Hy4.1-flash"
             );
@@ -220,6 +231,7 @@ impl Hy4Rank {
             caches,
             step_io,
             ngram,
+            draft,
             s,
         })
     }

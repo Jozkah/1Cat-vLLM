@@ -396,6 +396,21 @@ __global__ __launch_bounds__(256) void recent_positions_kernel(
   out_tokens[i] = pos >= 0 && first + at <= pos ? first + at : -1;
 }
 
+__global__ __launch_bounds__(256) void draft_lists_kernel(
+    const int32_t* __restrict__ picks, const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ positions, int32_t* __restrict__ out_tokens, int32_t rows,
+    int32_t width, int32_t topk) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (i >= static_cast<int64_t>(rows) * topk) return;
+  const int32_t row = static_cast<int32_t>(i / topk), at = static_cast<int32_t>(i - int64_t{row} * topk);
+  const int32_t seq = row / width, first = seq * width, own = at - (topk - width);
+  if (own < 0) {
+    out_tokens[i] = __ldg(picks + static_cast<int64_t>(__ldg(slots + seq)) * topk + at);
+  } else {
+    out_tokens[i] = own <= row - first ? __ldg(positions + first + own) : -1;
+  }
+}
+
 template <typename Desc>
 PoolCache cache_of(const Desc& d) {
   const int32_t dcp = d.dcp_size > 0 ? d.dcp_size : 1;
@@ -541,6 +556,22 @@ OnecatStatus onecat_attn_recent_positions(const int32_t* positions, int32_t* out
   const auto blocks = static_cast<unsigned int>((int64_t{num_rows} * topk + 255) / 256);
   recent_positions_kernel<<<blocks, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
       positions, out_tokens, num_rows, window, topk);
+  return check_kernel_launch(what);
+}
+
+OnecatStatus onecat_attn_draft_lists(const int32_t* picks, const int32_t* slots,
+                                     const int32_t* positions, int32_t* out_tokens,
+                                     int32_t num_seqs, int32_t width, int32_t topk,
+                                     OnecatStream stream) {
+  const char* what = "onecat_attn_draft_lists";
+  if (num_seqs <= 0) return ONECAT_OK;
+  if (!picks || !slots || !positions || !out_tokens || width <= 0 || topk <= width) return refuse(what);
+  onecat::detail::ScopedDevice dev(onecat::detail::unwrap_stream_device(stream));
+  if (dev.err != cudaSuccess) return onecat::detail::check_cuda(dev.err, what);
+  const int32_t rows = num_seqs * width;
+  const auto blocks = static_cast<unsigned int>((int64_t{rows} * topk + 255) / 256);
+  draft_lists_kernel<<<blocks, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+      picks, slots, positions, out_tokens, rows, width, topk);
   return check_kernel_launch(what);
 }
 

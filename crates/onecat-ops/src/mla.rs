@@ -689,6 +689,30 @@ pub fn attn_pooled_index_select(
     Ok(())
 }
 
+/// What each row of a drafter's block reads: the tokens picked for its sequence but for the last
+/// `width`, then the block's own positions up to the row's: `[seqs * width, topk]`.
+pub fn attn_draft_lists(
+    (picks, slots): (DevicePtr, DevicePtr),
+    positions: DevicePtr,
+    out: DeviceMutPtr,
+    (seqs, width, topk): (i32, i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_draft_lists(
+            picks.as_typed_ptr::<i32>(),
+            slots.as_typed_ptr::<i32>(),
+            positions.as_typed_ptr::<i32>(),
+            out.as_typed_mut_ptr::<i32>(),
+            seqs,
+            width,
+            topk,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 /// The last `window` positions of each row up to its own: `[rows, topk]`, -1 behind them.
 pub fn attn_recent_positions(
     positions: DevicePtr,

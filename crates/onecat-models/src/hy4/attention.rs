@@ -172,7 +172,7 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
-        let rope = if w.index.is_some() {
+        let rope = if w.sparse {
             &self.sparse_rope
         } else {
             &self.window_rope

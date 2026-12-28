@@ -7,6 +7,7 @@
 //! table that stays in host memory.
 
 mod attention;
+mod draft;
 mod ffn;
 mod index;
 mod init;
@@ -21,6 +22,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead, VocabParallelEmbed};
 
+use draft::Drafter;
 use ngram::NgramHost;
 use weights::{Layer, Mix};
 
@@ -140,6 +142,7 @@ pub struct Hy4Rank {
     caches: Vec<Cache>,
     step_io: StepDeviceStaging,
     ngram: Option<NgramHost>,
+    draft: Option<Drafter>,
     s: Scratch,
 }
 

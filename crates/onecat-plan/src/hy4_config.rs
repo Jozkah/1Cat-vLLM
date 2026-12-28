@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::accel::{AccelDecision, SpecAccelPolicy};
+
 /// The n-gram table ("Engram"): for some layers every token looks up `heads` rows for each n-gram order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Hy4NgramConfig {
@@ -60,6 +62,30 @@ pub struct Hy4Config {
     pub stream_eps: f32,
     pub stream_magnitude: f32,
     pub ngram: Hy4NgramConfig,
+    /// The layers whose caches the block drafter reads, one for each of its own. Empty: no drafter.
+    pub draft_layers: Vec<usize>,
+    pub draft_inner: usize,
+    pub draft_mask: i32,
+}
+
+/// How the drafter runs, and the tokens it drafts at a time.
+pub(crate) fn drafting(
+    in_files: bool,
+    steps: usize,
+    layers: usize,
+) -> (AccelDecision<SpecAccelPolicy>, usize) {
+    if in_files {
+        let what = format!("DFly-{steps} block draft + {layers}L verify");
+        (
+            AccelDecision::active(SpecAccelPolicy::DFlash2Parallel, what),
+            steps,
+        )
+    } else {
+        (
+            AccelDecision::fallback(SpecAccelPolicy::None, "no drafter in the model's files"),
+            0,
+        )
+    }
 }
 
 impl Hy4Config {
@@ -110,6 +136,17 @@ impl Hy4Config {
             stream_eps: f("hc_eps", 1e-6) as f32,
             stream_magnitude: f("hc_magnitude", 2.0) as f32,
             ngram: Self::ngram_from_json(text),
+            draft_layers: text
+                .get("dfly_target_kv_layers")
+                .and_then(Value::as_array)
+                .map(|v| {
+                    v.iter()
+                        .filter_map(|x| Some(x.as_u64()? as usize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            draft_inner: u("dfly_intermediate_size", 9216),
+            draft_mask: u("dfly_mask_token_id", 0) as i32,
         }
     }
 
