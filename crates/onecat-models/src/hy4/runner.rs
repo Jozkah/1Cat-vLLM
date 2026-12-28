@@ -280,6 +280,16 @@ impl ModelRunner for Hy4Rank {
         self.draft.as_ref().map_or(0, |d| d.seqs)
     }
 
+    /// The block is causal, so a shorter one drafts the same tokens as the start of a long one.
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        let most = self.mtp_steps();
+        let shorter = [4, 2].into_iter().filter(|&k| k < most);
+        std::iter::once(most)
+            .filter(|&k| k > 0)
+            .chain(shorter)
+            .collect()
+    }
+
     fn set_mtp_capture_width(&mut self, k: usize) {
         if let Some(d) = &mut self.draft {
             d.capture_steps = k.clamp(1, d.steps);

@@ -133,7 +133,7 @@ impl ModelFamily {
                 supports_l2_state_offload: true,
             },
             Self::HyV4Flash => ModelCapabilities {
-                supports_dynamic_k: false,
+                supports_dynamic_k: true,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
