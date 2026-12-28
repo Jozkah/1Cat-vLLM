@@ -626,3 +626,23 @@ impl Hy4Rank {
         }
     }
 }
+
+/// Places for the state of requests. The engine starts a round of `(requests, steps)` only while one
+/// place is free for each of its rows, beside those of the requests that run.
+pub(super) fn state_places(requests: usize, round: Option<(usize, usize)>) -> usize {
+    requests + round.map_or(0, |(seqs, steps)| 2 + seqs * (steps + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state_places;
+
+    #[test]
+    fn a_round_of_every_request_finds_its_places_free() {
+        assert_eq!(state_places(8, None), 8);
+        for running in 1..=8 {
+            let free = state_places(8, Some((8, 7))) - running;
+            assert!(free >= running * 8, "{running} requests: {free} free");
+        }
+    }
+}

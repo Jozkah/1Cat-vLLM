@@ -15,6 +15,7 @@ use onecat_ops::{Comm, DeviceMutPtr, GraphCache, OnecatStream, Session};
 
 use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
+use super::draft::state_places;
 use super::ffn::Flow;
 use super::ngram::Tokens;
 use super::{Hy4Rank, at, at_mut};
@@ -259,9 +260,10 @@ impl ModelRunner for Hy4Rank {
         self.shape.kv_blocks
     }
 
-    /// No state is kept beside the caches, so any number of places would do.
+    /// No state is kept beside the caches, so these places are only counted.
     fn usable_gdn_slots(&self) -> usize {
-        self.shape.places
+        let round = self.draft.as_ref().map(|d| (d.seqs, d.steps));
+        state_places(self.shape.places, round)
     }
 
     fn accel_profile(&self) -> Option<&onecat_plan::AccelerationProfile> {
