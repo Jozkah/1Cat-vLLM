@@ -315,6 +315,8 @@ impl Hy4Rank {
                 head_dim: LATENT,
                 num_shards: ranks as i32,
                 max_position: shape.max_position,
+                // Head after head in every row; the default puts 16 heads into two groups of all rows.
+                group2_layout: 0,
                 ..Default::default()
             };
             if let Some(c) = direct {

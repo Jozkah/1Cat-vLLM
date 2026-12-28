@@ -378,8 +378,6 @@ impl Source<'_> {
                 "logit_correction.hidden_norm.weight",
                 "correct.hidden_norm.weight",
             ),
-            ("logit_correction.gate_proj.weight", "correct.gate.weight"),
-            ("logit_correction.up_proj.weight", "correct.up.weight"),
             ("logit_correction.down_proj.weight", "correct.down.weight"),
             ("final_norm.weight", "norm.weight"),
         ] {
@@ -412,10 +410,17 @@ impl Source<'_> {
 
     fn draft_sharded(&self, layers: usize) -> Result<Vec<PreparedShardedEntry>> {
         let src = "model.dfly_layers";
-        let mut out = vec![self.by_rows(
-            &format!("{src}.logit_correction.out_proj.weight"),
-            "draft.correct.out.weight".into(),
-        )?];
+        let mut out = Vec::new();
+        for (from, to) in [
+            ("gate_proj", "gate"),
+            ("up_proj", "up"),
+            ("out_proj", "out"),
+        ] {
+            out.push(self.by_rows(
+                &format!("{src}.logit_correction.{from}.weight"),
+                format!("draft.correct.{to}.weight"),
+            )?);
+        }
         for l in 0..layers {
             let (from, to) = (format!("{src}.{l}"), format!("draft.layers.{l}"));
             let (a, b) = (format!("{from}.self_attn"), format!("{to}.self_attn"));
