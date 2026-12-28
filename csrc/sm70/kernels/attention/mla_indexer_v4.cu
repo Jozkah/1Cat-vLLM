@@ -224,7 +224,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     int32_t score_stride, int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift,
     int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
     int32_t q_layout, int32_t t_tile) {
-  static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
+  static_assert(kH == 32 || kH == 16 || kH == 8 || kH == 4, "kH must be 32, 16, 8, or 4");
   constexpr int kD = 128, kKTile = 128;
   constexpr int kHeadGroups = (kH + 7) / 8, kQsRows = (kH < 8) ? 8 : kH;
 
@@ -425,6 +425,8 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
       if constexpr (kHeadGroups == 4) {
         tot += s_u.split.wscores[slot][1][j] + s_u.split.wscores[slot][2][j] +
                s_u.split.wscores[slot][3][j];
+      } else if constexpr (kHeadGroups == 2) {
+        tot += s_u.split.wscores[slot][1][j];
       }
     }
     const __half hv = ok ? __float2half_rn(tot) : neg_inf;
@@ -913,9 +915,10 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
-      (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32) ||
+      (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32 &&
+       (desc->idx_heads != 16 || mode_b || desc->out_blk_max_fp16 != nullptr)) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio != 1 && desc->ratio != 2 && (desc->ratio != 4 || mode_b)) ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size ||
       (q_layout != 0 && dcp_size > 1 && (desc->idx_heads % dcp_size) != 0)) {
@@ -1069,6 +1072,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<16, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<8, true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
@@ -1177,6 +1183,8 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     } else {
       launch_a(mla_index_score_int8_mode_a_kernel<32, false>, nullptr);
     }
+  } else if (desc->idx_heads == 16) {
+    launch_a(mla_index_score_int8_mode_a_kernel<16, false>, nullptr);
   } else if (desc->idx_heads == 8) {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<8, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<8, false>, nullptr);

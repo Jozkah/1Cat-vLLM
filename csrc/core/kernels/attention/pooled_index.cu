@@ -264,6 +264,30 @@ __global__ __launch_bounds__(256, 4) void pooled_index_score_kernel(
   }
 }
 
+// The queries of a row as the scorer for long passes takes them. A thread has a pair of neighbours.
+__global__ __launch_bounds__(256) void pooled_index_queries_kernel(
+    __half* __restrict__ q, const __half* __restrict__ weights, float* __restrict__ out_weights,
+    int32_t* __restrict__ out_last_visible, const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ positions, int32_t heads, int32_t pool, int32_t max_position,
+    float weight_scale) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x), tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t pos = __ldg(positions + row);
+  if (tid == 0) out_last_visible[row] = pos < 0 ? -1 : pos / pool * pool - 1;
+  if (tid < heads) {
+    const int64_t at = static_cast<int64_t>(row) * heads + tid;
+    out_weights[at] = __half2float(__ldg(weights + at)) * weight_scale;
+  }
+  const float* cs = cos_sin + static_cast<int64_t>(min(max(pos, 0), max_position - 1)) * kGroup;
+  for (int32_t i = tid; i < heads * (kGroup / 2); i += 256) {
+    const int32_t h = i / (kGroup / 2), pair = i % (kGroup / 2);
+    half2* at = reinterpret_cast<half2*>(
+        q + (static_cast<int64_t>(row) * heads + h) * kDim + kGroup) + pair;
+    const float2 x = __half22float2(*at);
+    const float co = __ldg(cs + pair), si = __ldg(cs + 32 + pair);
+    *at = __floats2half2_rn(fmaf(x.x, co, -x.y * si), fmaf(x.y, co, x.x * si));
+  }
+}
+
 // 5. The tokens of the best `picks` pools of all ranks and of the query's own pool, in order. Grid:
 // a block a row; `pairs` holds each rank's best ones (key of the score << 32 | pool), 0 for none.
 __global__ __launch_bounds__(256) void pooled_index_select_kernel(
@@ -445,6 +469,29 @@ OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* de
       desc->pool_scales_fp32, desc->owned_lb, desc->owned_counts,
       static_cast<__half*>(desc->out_scores_fp16), desc->out_last_visible, desc->heads, desc->pool,
       desc->max_position, desc->max_owned_blocks, desc->score_stride, desc->weight_scale);
+  return check_kernel_launch(what);
+}
+
+OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* weights_fp16,
+                                              float* out_weights_fp32, int32_t* out_last_visible,
+                                              const float* cos_sin_cache, const int32_t* positions,
+                                              int32_t num_rows, int32_t heads, int32_t pool,
+                                              int32_t max_position, float weight_scale,
+                                              OnecatStream stream) {
+  const char* what = "onecat_attn_pooled_index_queries";
+  if (num_rows <= 0) return ONECAT_OK;
+  if (!q_inout_fp16 || !weights_fp16 || !out_weights_fp32 || !out_last_visible ||
+      !cos_sin_cache || !positions || heads <= 0 || heads > 256 || pool <= 0 ||
+      max_position <= 0) {
+    return refuse(what);
+  }
+  onecat::detail::ScopedDevice dev(onecat::detail::unwrap_stream_device(stream));
+  if (dev.err != cudaSuccess) return onecat::detail::check_cuda(dev.err, what);
+  pooled_index_queries_kernel<<<static_cast<unsigned int>(num_rows), 256, 0,
+                                onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<__half*>(q_inout_fp16), static_cast<const __half*>(weights_fp16),
+      out_weights_fp32, out_last_visible, cos_sin_cache, positions, heads, pool, max_position,
+      weight_scale);
   return check_kernel_launch(what);
 }
 

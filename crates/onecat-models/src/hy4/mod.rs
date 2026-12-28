@@ -103,6 +103,7 @@ struct Scratch {
     index_key: DeviceBuffer,
     index_query: DeviceBuffer,
     index_weights: DeviceBuffer,
+    index_weights_f32: DeviceBuffer,
     scores: DeviceBuffer,
     owned: DeviceBuffer,
     owned_counts: DeviceBuffer,

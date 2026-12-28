@@ -315,6 +315,7 @@ fn scratch(
         index_key: half(tokens, c.index_head_dim)?,
         index_query: half(tokens, c.index_heads * c.index_head_dim)?,
         index_weights: half(tokens, c.index_heads)?,
+        index_weights_f32: word(search, c.index_heads)?,
         scores: half(search, shape.score_stride)?,
         owned: word(max_batch, shape.max_owned_blocks)?,
         owned_counts: word(max_batch, 1)?,

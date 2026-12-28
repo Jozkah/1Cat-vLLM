@@ -4,10 +4,10 @@
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::mla as ops_mla;
+use onecat_ops::mla::{self as ops_mla, PooledIndexQueries};
 use onecat_ops::{
-    Comm, DevicePtr, OnecatDtype, OnecatMlaTopkLocalDesc, OnecatPooledIndexKeysDesc,
-    OnecatPooledIndexScoreDesc, OnecatStream, Session,
+    Comm, DevicePtr, OnecatDtype, OnecatMlaIndexInt8Desc, OnecatMlaTopkLocalDesc,
+    OnecatPooledIndexKeysDesc, OnecatPooledIndexScoreDesc, OnecatStream, Session,
 };
 
 use crate::GraphCaptureDims;
@@ -15,6 +15,9 @@ use crate::blocks::require_comm;
 
 use super::weights::Index;
 use super::{Hy4Rank, IndexCache, POOLS, SEARCH_ROWS, TOPK, at, at_mut};
+
+/// Rows from which on a pass is scored on the tensor cores.
+const LONG_ROWS: usize = 24;
 
 impl Hy4Rank {
     /// Keeps the keys of the step's tokens and leaves the list of every row in `s.found`. `lists_done`: an
@@ -100,45 +103,101 @@ impl Hy4Rank {
             stream,
         )?;
 
-        let rows_at_once = SEARCH_ROWS;
-        for first in (0..total as usize).step_by(rows_at_once) {
-            let rows = rows_at_once.min(total as usize - first);
+        let weight_scale = 1.0 / ((heads * dim) as f32).sqrt();
+        for first in (0..total as usize).step_by(SEARCH_ROWS) {
+            let rows = SEARCH_ROWS.min(total as usize - first);
             let t2s = at(&io.d_token_to_seq, first * 4).as_typed_ptr::<i32>();
             let positions = at(&io.d_positions, first * 4);
-            ops_mla::attn_pooled_index_score(
-                &OnecatPooledIndexScoreDesc {
-                    q_fp16: at(&s.index_query, first * (heads * dim) as usize * 2).as_ptr(),
-                    weights_fp16: at(&s.index_weights, first * heads as usize * 2).as_ptr(),
-                    cos_sin_cache: rope,
-                    pool_keys_i8: at(&cache.pools, 0).as_typed_ptr::<i8>(),
-                    pool_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
-                    block_table: table,
-                    token_to_seq: t2s,
-                    positions: positions.as_typed_ptr::<i32>(),
-                    seq_lens: at(&io.d_seq_lens, 0).as_typed_ptr::<i32>(),
-                    owned_lb: at_mut(&s.owned, 0).as_typed_mut_ptr::<i32>(),
-                    owned_counts: at_mut(&s.owned_counts, 0).as_typed_mut_ptr::<i32>(),
-                    out_scores_fp16: s.scores.as_mut_ptr(),
-                    out_last_visible: at_mut(&s.last_visible, 0).as_typed_mut_ptr::<i32>(),
-                    num_rows: rows as i32,
-                    num_seqs: dims.num_seqs,
-                    heads,
-                    dim,
-                    pool,
-                    max_position: shape.max_position,
-                    max_blocks_per_seq: dims.max_blocks_per_seq,
-                    max_owned_blocks: shape.max_owned_blocks as i32,
-                    block_size: shape.block,
-                    score_stride: shape.score_stride as i32,
-                    dcp_size: shape.dcp as i32,
-                    dcp_rank: shape.dcp_rank as i32,
-                    virtual_dummy_block: shape.dummy_block,
-                    phys_dummy_block: shape.phys_dummy_block,
-                    reuse_owned: i32::from(lists_done || first > 0),
-                    weight_scale: 1.0 / ((heads * dim) as f32).sqrt(),
-                },
-                stream,
-            )?;
+            let queries = at_mut(&s.index_query, first * (heads * dim) as usize * 2);
+            let weights = at(&s.index_weights, first * heads as usize * 2);
+            let owned_lb = at_mut(&s.owned, 0).as_typed_mut_ptr::<i32>();
+            let owned_counts = at_mut(&s.owned_counts, 0).as_typed_mut_ptr::<i32>();
+            let known = lists_done || first > 0;
+            if total as usize >= LONG_ROWS {
+                // Tensor cores, on queries that are rotated first.
+                ops_mla::attn_pooled_index_queries(
+                    &PooledIndexQueries {
+                        q_inout: queries,
+                        weights,
+                        out_weights: at_mut(&s.index_weights_f32, 0),
+                        out_last_visible: at_mut(&s.last_visible, 0),
+                        cos_sin: at(&self.sparse_rope, 0),
+                        positions,
+                        rows: rows as i32,
+                        heads,
+                        pool,
+                        max_position: shape.max_position,
+                        weight_scale,
+                    },
+                    stream,
+                )?;
+                ops_mla::attn_mla_index_score_int8_dcp(
+                    sess,
+                    &OnecatMlaIndexInt8Desc {
+                        q_idx_fp16: queries.as_ptr(),
+                        k_idx_cache_i8: cache.pools.as_ptr(),
+                        k_idx_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
+                        q_weights_fp32: at(&s.index_weights_f32, 0).as_typed_ptr::<f32>(),
+                        block_table: table,
+                        token_to_seq: t2s,
+                        positions: at(&s.last_visible, 0).as_typed_ptr::<i32>(),
+                        out_scores_fp16: s.scores.as_mut_ptr(),
+                        out_owned_lb: owned_lb,
+                        out_owned_counts: owned_counts,
+                        num_seqs: dims.num_seqs,
+                        num_rows: rows as i32,
+                        idx_heads: heads,
+                        page_size_comp: shape.block / pool,
+                        max_blocks_per_seq: dims.max_blocks_per_seq,
+                        max_owned_blocks: shape.max_owned_blocks as i32,
+                        ratio: pool,
+                        max_comp_len: (dims.max_kv_len + pool - 1) / pool,
+                        score_stride: shape.score_stride as i32,
+                        dcp_size: shape.dcp as i32,
+                        dcp_rank: shape.dcp_rank as i32,
+                        virtual_dummy_block: shape.dummy_block,
+                        phys_dummy_block: shape.phys_dummy_block,
+                        q_is_ag_layout: if known { 0x10 } else { 0 },
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+            } else {
+                ops_mla::attn_pooled_index_score(
+                    &OnecatPooledIndexScoreDesc {
+                        q_fp16: queries.as_ptr(),
+                        weights_fp16: weights.as_ptr(),
+                        cos_sin_cache: rope,
+                        pool_keys_i8: at(&cache.pools, 0).as_typed_ptr::<i8>(),
+                        pool_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
+                        block_table: table,
+                        token_to_seq: t2s,
+                        positions: positions.as_typed_ptr::<i32>(),
+                        seq_lens: at(&io.d_seq_lens, 0).as_typed_ptr::<i32>(),
+                        owned_lb,
+                        owned_counts,
+                        out_scores_fp16: s.scores.as_mut_ptr(),
+                        out_last_visible: at_mut(&s.last_visible, 0).as_typed_mut_ptr::<i32>(),
+                        num_rows: rows as i32,
+                        num_seqs: dims.num_seqs,
+                        heads,
+                        dim,
+                        pool,
+                        max_position: shape.max_position,
+                        max_blocks_per_seq: dims.max_blocks_per_seq,
+                        max_owned_blocks: shape.max_owned_blocks as i32,
+                        block_size: shape.block,
+                        score_stride: shape.score_stride as i32,
+                        dcp_size: shape.dcp as i32,
+                        dcp_rank: shape.dcp_rank as i32,
+                        virtual_dummy_block: shape.dummy_block,
+                        phys_dummy_block: shape.phys_dummy_block,
+                        reuse_owned: i32::from(known),
+                        weight_scale,
+                    },
+                    stream,
+                )?;
+            }
             ops_mla::attn_mla_index_topk_local(
                 &OnecatMlaTopkLocalDesc {
                     scores_fp16: s.scores.as_ptr(),

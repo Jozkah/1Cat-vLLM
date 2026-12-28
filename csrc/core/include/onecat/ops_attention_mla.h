@@ -118,11 +118,11 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t* out_owned_counts;       // Mode A: [num_seqs] count of owned logical blocks
   int32_t num_seqs;
   int32_t num_rows;
-  int32_t idx_heads;               // 4, 8, or 32
-  int32_t page_size_comp;          // block_size / ratio (8 or 16)
+  int32_t idx_heads;               // 4, 8, or 32; 16 in Mode A without out_blk_max
+  int32_t page_size_comp;          // block_size / ratio (8 or 16; 4 with 16 heads)
   int32_t max_blocks_per_seq;
   int32_t max_owned_blocks;
-  int32_t ratio;                   // 1 or 2
+  int32_t ratio;                   // 1 or 2; 4 in Mode A
   int32_t max_comp_len;
   int32_t score_stride;
   int32_t num_cand_blocks;         // Mode B count (e.g. 2048); 0 in Mode A
@@ -628,6 +628,16 @@ typedef struct OnecatPooledIndexScoreDesc {
 // pool and `out_last_visible` as the positions.
 OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* desc,
                                             OnecatStream stream);
+
+// What onecat_attn_mla_index_score_int8_dcp needs to give the same scores in a long pass: the queries
+// [num_rows, heads, dim] rotated in place, their weights scaled in FP32, and as the positions the last
+// token before each row's own pool.
+OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* weights_fp16,
+                                              float* out_weights_fp32, int32_t* out_last_visible,
+                                              const float* cos_sin_cache, const int32_t* positions,
+                                              int32_t num_rows, int32_t heads, int32_t pool,
+                                              int32_t max_position, float weight_scale,
+                                              OnecatStream stream);
 
 // `pairs` [shards, num_rows, per_shard] from onecat_attn_mla_index_topk_local of every rank. Writes
 // the tokens of the best topk / pool - 1 pools and those of the row's own pool up to the row itself,

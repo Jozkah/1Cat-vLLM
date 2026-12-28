@@ -9977,6 +9977,20 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatPooledIndexScoreDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_pooled_index_queries(
+        q_inout_fp16: *mut c_void,
+        weights_fp16: *const c_void,
+        out_weights_fp32: *mut f32,
+        out_last_visible: *mut i32,
+        cos_sin_cache: *const f32,
+        positions: *const i32,
+        num_rows: i32,
+        heads: i32,
+        pool: i32,
+        max_position: i32,
+        weight_scale: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_pooled_index_select(
         pairs: *const u64,
         positions: *const i32,

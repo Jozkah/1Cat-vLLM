@@ -107,7 +107,7 @@ void correctness() {
   std::vector<Buf<half>*> tk; std::vector<Buf<int8_t>*> pk; std::vector<Buf<float>*> ps;
   for (int r = 0; r < R; ++r) { tk.push_back(new Buf<half>(size_t(VB / R) * B * D)); pk.push_back(new Buf<int8_t>(size_t(VB / R) * (B / P) * D)); ps.push_back(new Buf<float>(size_t(VB / R) * (B / P) * 2)); }
   std::vector<int> now(S, 0);
-  double worst_tok = 0, worst_pool = 0, worst_score = 0; long bad_sel = 0, bad_recent = 0, bad_owned = 0, cut_rows = 0;
+  double worst_tok = 0, worst_pool = 0, worst_score = 0, worst_long = 0; long hidden_seen = 0; long bad_sel = 0, bad_recent = 0, bad_owned = 0, cut_rows = 0;
   for (size_t step = 0; step < steps.size(); ++step) {
     const auto& rows = steps[step]; const int M = int(rows.size());
     std::vector<int> t2s(M), pos(M); for (int i = 0; i < M; ++i) { t2s[i] = rows[i].seq; pos[i] = rows[i].pos; if (rows[i].seq >= 0) now[rows[i].seq] = rows[i].pos + 1; }
@@ -133,7 +133,18 @@ void correctness() {
       OnecatMlaTopkLocalDesc t{}; t.scores_fp16 = sc.p; t.token_to_seq = d_t2s.p; t.positions = last.p; t.owned_lb = olb.p; t.owned_counts = oc.p; t.out_pairs_u64 = pairs.p + size_t(r) * M * EACH; t.num_rows = M; t.score_stride = stride; t.max_owned_blocks = LB;
       t.page_size_comp = B / P; t.ratio = P; t.elem_group_size = 1; t.topk = EACH;
       ST(onecat_attn_mla_index_topk_local(&t, st));
-      scores[r] = sc.get(); lb[r] = olb.get(); cnt[r] = oc.get(); hk[r] = pk[r]->get(); hs[r] = ps[r]->get();
+      scores[r] = sc.get();
+      { // The scorer for long passes, on the lists that are there already.
+        Buf<half> q2(q), sc2(size_t(M) * stride); Buf<float> w2(size_t(M) * H); Buf<int> last2(M);
+        ST(onecat_attn_pooled_index_queries(q2.p, d_w.p, w2.p, last2.p, cs.p, d_pos.p, M, H, P, POS, WS, st));
+        OnecatMlaIndexInt8Desc l{}; l.q_idx_fp16 = q2.p; l.k_idx_cache_i8 = pk[r]->p; l.k_idx_scales_fp32 = ps[r]->p; l.q_weights_fp32 = w2.p; l.block_table = bt.p; l.token_to_seq = d_t2s.p; l.positions = last2.p; l.out_scores_fp16 = sc2.p; l.out_owned_lb = olb.p; l.out_owned_counts = oc.p;
+        l.num_seqs = S; l.num_rows = M; l.idx_heads = H; l.page_size_comp = B / P; l.max_blocks_per_seq = LB; l.max_owned_blocks = LB; l.ratio = P; l.max_comp_len = LB * (B / P); l.score_stride = stride; l.dcp_size = R; l.dcp_rank = r; l.virtual_dummy_block = VB - 1; l.phys_dummy_block = VB / R - 1; l.q_is_ag_layout = 0x10;
+        ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); const auto other = sc2.get(); const auto lists = olb.get(), counts = oc.get();
+        for (int i = 0; i < M; ++i) if (rows[i].seq >= 0) for (int c = 0; c < counts[rows[i].seq] * (B / P); ++c) {
+          const int id = lists[rows[i].seq * LB + c / (B / P)] * (B / P) + c % (B / P); const float a = __half2float(scores[r][size_t(i) * stride + c]), b = __half2float(other[size_t(i) * stride + c]);
+          if (id < rows[i].pos / P) worst_long = std::max(worst_long, double(std::fabs(a - b)) / (std::fabs(a) + 0.05)); else hidden_seen += b > -60000.f; }
+      }
+      lb[r] = olb.get(); cnt[r] = oc.get(); hk[r] = pk[r]->get(); hs[r] = ps[r]->get();
       const auto keys = tk[r]->get();
       for (int i = 0; i < M; ++i) if (rows[i].seq >= 0) {
         const int vb = table[rows[i].seq * LB + rows[i].pos / B]; if (vb % R != r) continue;
@@ -176,6 +187,7 @@ void correctness() {
   check(worst_tok < 4e-3, "token keys, largest difference", worst_tok);
   check(worst_pool < 0.56, "pool keys, largest difference in steps of the scale", worst_pool);
   check(worst_score < 3e-3, "scores, largest relative difference", worst_score);
+  check(worst_long < 2e-2 && hidden_seen == 0, "scores of the scorer for long passes against them", worst_long);
   check(bad_owned == 0, "lists of owned blocks", double(bad_owned));
   check(bad_sel == 0 && cut_rows > 800, "selected tokens, wrong rows", double(bad_sel));
   check(bad_recent == 0, "last positions, wrong entries", double(bad_recent));
@@ -184,7 +196,7 @@ void correctness() {
 
 // One rank's launches for `rows` tokens at the end of a context of `ctx`.
 void bench(int rows, int ctx) {
-  const Weights w; const int LB = ctx / B, stride = (LB / R + 1) * (B / P);
+  const Weights w; const int LB = ctx / B, stride = ((LB / R + 1) * (B / P) + 63) & ~63;
   std::vector<int> table(LB), t2s(rows, 0), pos(rows), len(1, ctx); for (int i = 0; i < LB; ++i) table[i] = i; for (int i = 0; i < rows; ++i) pos[i] = ctx - rows + i;
   Buf<half> norm(w.norm), value(w.value), gate(w.gate), bias(w.bias), pnorm(w.pnorm), raw(noise(size_t(rows) * D, 2.f, 7)), q(noise(size_t(rows) * H * D, 1.f, 8)), hw(noise(size_t(rows) * H, 1.f, 9)), keys(noise(size_t(LB / R + 1) * B * D, 1.f, 10)), sc(size_t(rows) * stride);
   std::vector<int8_t> rk(size_t(LB / R + 1) * (B / P) * D); std::mt19937 g(5); for (auto& x : rk) x = int8_t(int(g() % 255) - 127);
@@ -194,15 +206,18 @@ void bench(int rows, int ctx) {
   OnecatPooledIndexScoreDesc s{}; s.q_fp16 = q.p; s.weights_fp16 = hw.p; s.cos_sin_cache = cs.p; s.pool_keys_i8 = pk.p; s.pool_scales_fp32 = ps.p; s.block_table = bt.p; s.token_to_seq = d_t2s.p; s.positions = d_pos.p; s.seq_lens = d_len.p; s.owned_lb = olb.p; s.owned_counts = oc.p; s.out_scores_fp16 = sc.p; s.out_last_visible = last.p;
   s.num_rows = rows; s.num_seqs = 1; s.heads = H; s.dim = D; s.pool = P; s.max_position = POS; s.max_blocks_per_seq = LB; s.max_owned_blocks = LB / R + 1; s.block_size = B; s.score_stride = stride; s.dcp_size = R; s.weight_scale = WS;
   OnecatMlaTopkLocalDesc t{}; t.scores_fp16 = sc.p; t.token_to_seq = d_t2s.p; t.positions = last.p; t.owned_lb = olb.p; t.owned_counts = oc.p; t.out_pairs_u64 = pairs.p; t.num_rows = rows; t.score_stride = stride; t.max_owned_blocks = LB / R + 1; t.page_size_comp = B / P; t.ratio = P; t.elem_group_size = 1; t.topk = EACH;
-  const cudaStream_t c = onecat::detail::unwrap_stream(st); double us[4];
-  for (int part = 0; part < 4; ++part) {
+  const cudaStream_t c = onecat::detail::unwrap_stream(st); double us[5]; Buf<float> w2(size_t(rows) * H);
+  OnecatMlaIndexInt8Desc l{}; l.q_idx_fp16 = q.p; l.k_idx_cache_i8 = pk.p; l.k_idx_scales_fp32 = ps.p; l.q_weights_fp32 = w2.p; l.block_table = bt.p; l.token_to_seq = d_t2s.p; l.positions = last.p; l.out_scores_fp16 = sc.p; l.out_owned_lb = olb.p; l.out_owned_counts = oc.p;
+  l.num_seqs = 1; l.num_rows = rows; l.idx_heads = H; l.page_size_comp = B / P; l.max_blocks_per_seq = LB; l.max_owned_blocks = LB / R + 1; l.ratio = P; l.max_comp_len = LB * (B / P); l.score_stride = stride; l.dcp_size = R;
+  for (int part = 0; part < 5; ++part) {
     auto go = [&] {
       if (part == 0) ST(onecat_attn_pooled_index_keys(&k, st));
       if (part == 1) ST(onecat_attn_pooled_index_score(&s, st));
       if (part == 2) ST(onecat_attn_mla_index_topk_local(&t, st));
+      if (part == 4) { ST(onecat_attn_pooled_index_queries(q.p, hw.p, w2.p, last.p, cs.p, d_pos.p, rows, H, P, POS, WS, st)); ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); }
       if (part == 3) ST(onecat_attn_pooled_index_select(pairs.p, d_pos.p, out.p, rows, R, EACH, P, K, st)); };
     const int n = rows > 256 ? 10 : 100; go(); go(); cudaEvent_t a, b; OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); OK(cudaEventRecord(a, c)); for (int i = 0; i < n; ++i) go(); OK(cudaEventRecord(b, c)); OK(cudaEventSynchronize(b)); float ms; OK(cudaEventElapsedTime(&ms, a, b)); us[part] = ms * 1e3 / n; cudaEventDestroy(a); cudaEventDestroy(b); }
-  std::printf("rows %4d, context %6d: us keys %.1f, scores %.1f, local top %.1f, choice %.1f\n", rows, ctx, us[0], us[1], us[2], us[3]); std::fflush(stdout);
+  std::printf("rows %4d, context %6d: us keys %.1f, scores %.1f, local top %.1f, choice %.1f; scores of the scorer for long passes %.1f\n", rows, ctx, us[0], us[1], us[2], us[3], us[4]); std::fflush(stdout);
 }
 
 }  // namespace

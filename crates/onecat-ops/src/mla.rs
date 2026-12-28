@@ -626,6 +626,42 @@ pub fn attn_pooled_index_score(
     Ok(())
 }
 
+/// What [`attn_pooled_index_queries`] reads and writes, for `rows` rows of `heads` heads.
+pub struct PooledIndexQueries {
+    pub q_inout: DeviceMutPtr,
+    pub weights: DevicePtr,
+    pub out_weights: DeviceMutPtr,
+    pub out_last_visible: DeviceMutPtr,
+    pub cos_sin: DevicePtr,
+    pub positions: DevicePtr,
+    pub rows: i32,
+    pub heads: i32,
+    pub pool: i32,
+    pub max_position: i32,
+    pub weight_scale: f32,
+}
+
+/// Prepares the queries of a pooled index for [`attn_mla_index_score_int8_dcp`].
+pub fn attn_pooled_index_queries(x: &PooledIndexQueries, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_pooled_index_queries(
+            x.q_inout.as_mut_ptr(),
+            x.weights.as_ptr(),
+            x.out_weights.as_typed_mut_ptr::<f32>(),
+            x.out_last_visible.as_typed_mut_ptr::<i32>(),
+            x.cos_sin.as_typed_ptr::<f32>(),
+            x.positions.as_typed_ptr::<i32>(),
+            x.rows,
+            x.heads,
+            x.pool,
+            x.max_position,
+            x.weight_scale,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 /// The tokens of the best pools of all `shards` and of each row's own pool: `[rows, topk]` in
 /// `out`, ascending, -1 behind them. `pairs` holds `per_shard` pools a shard and row.
 pub fn attn_pooled_index_select(
