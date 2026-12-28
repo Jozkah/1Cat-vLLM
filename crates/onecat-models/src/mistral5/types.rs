@@ -555,6 +555,7 @@ pub(super) struct Mistral5Shared {
     pub(super) shared_inter_local: i32,
     pub(super) dense_inter_local: i32,
     pub(super) moe_routed_scale: f32,
+    pub(super) one_launch_rows: i32,
     pub(super) moe_clamp_limit: f32,
     pub(super) wide_streams: i32,
     pub(super) wide_max_forget: f32,

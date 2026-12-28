@@ -1301,7 +1301,9 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(desc->down_f32) |
                              reinterpret_cast<uintptr_t>(desc->norm_weight) |
                              reinterpret_cast<uintptr_t>(desc->output);
-  if ((W != 2 && W != 4) || desc->num_tokens > 64 || desc->top_k > 32 ||
+  // A block takes a row, and two blocks of 384 threads share an SM.
+  constexpr int32_t kMostRows = 128;
+  if ((W != 2 && W != 4) || desc->num_tokens > kMostRows || desc->top_k > 32 ||
       desc->hidden_size > 6144 || (desc->hidden_size & 7) != 0 ||
       total_elems > onecat::comm::kPushMaxElems || (ptr_bits & 15u) != 0u) {
     return ONECAT_ERR_UNSUPPORTED;
@@ -1312,7 +1314,7 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t vec_h = desc->hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t max_grid = (threads <= 384) ? 64 : 32;
+  const int32_t max_grid = (threads <= 384) ? kMostRows : 32;
   const int32_t grid = std::min<int32_t>(desc->num_tokens, max_grid);
   if (W == 4) {
     onecat::comm::p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>

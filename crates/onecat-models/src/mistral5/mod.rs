@@ -344,6 +344,7 @@ impl Mistral5Rank {
             plan,
         );
 
+        let gpu = onecat_ops::device_query(sess.device_id())?;
         let shared = Arc::new(Mistral5Shared {
             ctx,
             weights,
@@ -372,6 +373,7 @@ impl Mistral5Rank {
             shared_inter_local,
             dense_inter_local,
             moe_routed_scale,
+            one_launch_rows: moe::one_launch_rows(gpu.sm_major, gpu.sm_minor),
             moe_clamp_limit: model_cfg.moe_act_tanh_clamp,
             wide_streams: model_cfg.wide_residual_streams.max(1) as i32,
             wide_max_forget: model_cfg.wide_residual_max_forget,

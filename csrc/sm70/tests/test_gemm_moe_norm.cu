@@ -7688,7 +7688,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
       }
     }
 
-    // Verify fused router M=65 guard returns INVALID_ARG.
+    // Verify fused router M=129 guard returns INVALID_ARG.
     OnecatMoeMxfp4LatentDesc bad_fr{};
     bad_fr.hidden_states = d_ws.ptr;
     bad_fr.w1_qcodes = d_w1c.ptr;
@@ -7703,7 +7703,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     bad_fr.router_logits_fp32 = static_cast<const float*>(d_biases.ptr);
     bad_fr.out_expert_ids = static_cast<int32_t*>(d_ws.ptr);
     bad_fr.out_expert_weights = static_cast<float*>(d_ws.ptr);
-    bad_fr.num_tokens = 65;
+    bad_fr.num_tokens = 129;
     bad_fr.num_experts = E;
     bad_fr.top_k = kTopK;
     bad_fr.hidden_size = kH;
@@ -7711,7 +7711,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     bad_fr.scale_mode = 0;
     CHECK_COND(onecat_moe_mxfp4_qpn_latent_forward(&bad_fr, stream) ==
                    ONECAT_ERR_INVALID_ARG,
-               "moe_latent fused router M=65 must return INVALID_ARG");
+               "moe_latent fused router M=129 must return INVALID_ARG");
   }
   return true;
 }
