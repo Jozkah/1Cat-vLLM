@@ -33,6 +33,18 @@ pub(super) fn knows_low_and_high_only(template: &str) -> bool {
             .any(|effort| literals.contains(*effort))
 }
 
+/// Whether a template knows the efforts `no_think` and `high` only and refuses every other word, as the
+/// one of Hy4.1.
+pub(super) fn knows_no_think_and_high_only(template: &str) -> bool {
+    let literals = code_literals(template);
+    template.contains("reasoning_effort")
+        && literals.contains("no_think")
+        && literals.contains("high")
+        && !["low", "medium", "none"]
+            .iter()
+            .any(|effort| literals.contains(*effort))
+}
+
 /// The string literals of the code of `template`. Plain text and comments do not count.
 fn code_literals(template: &str) -> HashSet<String> {
     let mut literals = HashSet::new();

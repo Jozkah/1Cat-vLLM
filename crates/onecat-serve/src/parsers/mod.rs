@@ -13,6 +13,7 @@ mod hermes;
 #[cfg(test)]
 mod hermes_tests;
 mod hermes_xml;
+mod hy_v4;
 mod inkling;
 mod mistral_tools;
 pub(crate) mod muse_glimmer;
@@ -68,6 +69,7 @@ pub enum ParserFamily {
     Mistral5,
     MuseGlimmer,
     Glm,
+    HyV4,
     Generic,
 }
 
@@ -91,6 +93,8 @@ impl ParserFamily {
             Some(Self::MuseGlimmer)
         } else if s.contains("glm") {
             Some(Self::Glm)
+        } else if s.contains("hy_v4") || s.contains("hyv4") {
+            Some(Self::HyV4)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
         } else if s.contains("qwen") {
@@ -123,6 +127,7 @@ impl ParserFamily {
             "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
             "muse_glimmer" | "muse-glimmer" | "museglimmer" | "atem" => Some(Self::MuseGlimmer),
             "glm" | "glm4" | "glm45" | "glm47" | "glm5" | "glm54" | "glm_loop" => Some(Self::Glm),
+            "hy" | "hy4" | "hy_v4" => Some(Self::HyV4),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }
@@ -136,6 +141,7 @@ impl ParserFamily {
             Self::DeepSeekV41 | Self::DeepSeekV32 | Self::Glm => ReasoningStyle::ThinkTag {
                 allow_implicit_tool_end: false,
             },
+            Self::HyV4 => Self::Glm.reasoning_style(),
             Self::Inkling2 => ReasoningStyle::Inkling,
             Self::Gemma4 => ReasoningStyle::Gemma4,
             Self::Mistral5 => ReasoningStyle::MistralThink,
@@ -152,7 +158,7 @@ impl ParserFamily {
             Self::Gemma4 => ToolParserKind::Gemma4,
             Self::Mistral5 => ToolParserKind::Mistral,
             Self::MuseGlimmer => ToolParserKind::MuseGlimmer,
-            Self::Glm => ToolParserKind::Glm,
+            Self::Glm | Self::HyV4 => ToolParserKind::Glm,
         }
     }
 
@@ -167,6 +173,7 @@ impl ParserFamily {
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
             Self::Glm => "glm",
+            Self::HyV4 => "hy_v4",
             Self::Generic => "generic",
         }
     }
@@ -214,6 +221,7 @@ pub struct ParsedOutput {
 /// sequences) never leak broken or half-parsed tool calls.
 pub struct OutputStreamParser {
     family: ParserFamily,
+    plain_tags: Option<hy_v4::PlainTags>,
     reasoning: ReasoningStreamParser,
     tools: ToolCallStreamParser,
     pending_tool_events: Vec<ParsedEvent>,
@@ -266,6 +274,7 @@ impl OutputStreamParser {
         };
         Self {
             family,
+            plain_tags: (family == ParserFamily::HyV4).then(Default::default),
             reasoning,
             tools,
             pending_tool_events: Vec::new(),
@@ -284,6 +293,21 @@ impl OutputStreamParser {
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<ParsedEvent> {
+        match self.plain_tags.as_mut().map(|tags| tags.push(delta)) {
+            Some(plain) => self.push_plain(&plain),
+            None => self.push_plain(delta),
+        }
+    }
+
+    /// Hands on what was held back as the possible start of a tag.
+    fn release_held_tag(&mut self) -> Vec<ParsedEvent> {
+        match self.plain_tags.as_mut().map(hy_v4::PlainTags::finish) {
+            Some(rest) if !rest.is_empty() => self.push_plain(&rest),
+            _ => Vec::new(),
+        }
+    }
+
+    fn push_plain(&mut self, delta: &str) -> Vec<ParsedEvent> {
         let mut out = Vec::new();
         for r_ev in self.reasoning.push(delta) {
             match r_ev {
@@ -300,7 +324,7 @@ impl OutputStreamParser {
     }
 
     pub fn finish(&mut self) -> Vec<ParsedEvent> {
-        let mut out = Vec::new();
+        let mut out = self.release_held_tag();
         for r_ev in self.reasoning.finish() {
             match r_ev {
                 ReasoningDelta::Reasoning(r) => out.push(ParsedEvent::Reasoning(r)),
@@ -348,7 +372,7 @@ impl OutputStreamParser {
     /// `FinishReason::Cancelled`, or stop-sequence truncation), discarding any trailing unclosed
     /// tool-call frame while keeping already-closed calls.
     pub fn finish_truncated(&mut self) -> Vec<ParsedEvent> {
-        let mut out = Vec::new();
+        let mut out = self.release_held_tag();
         for r_ev in self.reasoning.finish() {
             match r_ev {
                 ReasoningDelta::Reasoning(r) => out.push(ParsedEvent::Reasoning(r)),

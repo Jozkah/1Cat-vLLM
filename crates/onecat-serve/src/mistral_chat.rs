@@ -28,6 +28,7 @@ pub(crate) fn close_think_candidates(family: ParserFamily) -> &'static [&'static
         ParserFamily::Gemma4 => &["<channel|>", "</think>"],
         ParserFamily::Mistral5 => &["[/THINK]", "</think>"],
         ParserFamily::MuseGlimmer => &["<|eom|>", "<|eot|>"],
+        ParserFamily::HyV4 => &["</think:opensource>"],
         ParserFamily::Qwen
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
@@ -43,6 +44,7 @@ pub(crate) fn open_think_candidates(family: ParserFamily) -> &'static [&'static 
         ParserFamily::Inkling2 => &["<|content_thinking|>", "<|message_model|>", "<think>"],
         ParserFamily::Gemma4 => &["<|channel>thought", "<|channel>", "<think>"],
         ParserFamily::Mistral5 => &["[THINK]", "<think>"],
+        ParserFamily::HyV4 => &["<think:opensource>"],
         ParserFamily::MuseGlimmer => &[
             "<|start|>assistant to=self<|message|>",
             "to=self<|message|>",

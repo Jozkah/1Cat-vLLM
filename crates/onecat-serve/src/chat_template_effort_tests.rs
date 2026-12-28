@@ -259,3 +259,33 @@ fn a_template_with_a_switch_or_more_efforts_decides_for_itself() {
         assert_eq!(got.as_deref(), Ok("max"), "{more}");
     }
 }
+
+/// How the template of Hy4.1 reads the effort.
+const HY: &str = r#"{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' %}{%- elif reasoning_effort not in ['no_think', 'high'] %}{{- raise_exception('no') }}{%- endif %}{{ reasoning_effort }}"#;
+
+#[test]
+fn hy_gets_one_of_its_two_words_for_every_effort() {
+    assert!(knows_no_think_and_high_only(HY));
+    assert!(!knows_no_think_and_high_only(GLM));
+    let family = TemplateFamily::QwenChatMl;
+    let r = ChatTemplateRenderer::from_template_str(Some(HY), "<s>", "</s>", family).unwrap();
+    let text = |effort: Option<&str>, thinking: Option<bool>| {
+        let opts = RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: thinking,
+            reasoning_effort: effort,
+            tools: None,
+            extra_kwargs: None,
+        };
+        r.render(&[TemplateMessage::simple("user", "hello")], &opts)
+            .unwrap()
+            .text
+    };
+    for effort in [None, Some("low"), Some("medium"), Some("high"), Some("max")] {
+        assert_eq!(text(effort, None), "high", "{effort:?}");
+    }
+    for effort in ["none", "off", "minimal", "no_think"] {
+        assert_eq!(text(Some(effort), None), "no_think", "{effort}");
+    }
+    assert_eq!(text(Some("high"), Some(false)), "no_think");
+}

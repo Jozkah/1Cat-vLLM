@@ -279,6 +279,7 @@ pub fn build_tool_lark(
             Err("the Muse-Glimmer tool grammar only supports mandatory tool calls".to_string())
         }
         ParserFamily::Glm => build_glm_xml_lark(tools, require_call, opts),
+        ParserFamily::HyV4 => Err("there is no Hy4 tool grammar".to_string()),
     }
 }
 
@@ -322,6 +323,7 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
         | ParserFamily::Glm
+        | ParserFamily::HyV4
         | ParserFamily::Generic => {
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");

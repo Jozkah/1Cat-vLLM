@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) use self::effort::turns_thinking_off;
-use self::effort::{known_off_efforts, knows_low_and_high_only};
+use self::effort::{known_off_efforts, knows_low_and_high_only, knows_no_think_and_high_only};
 use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
@@ -226,6 +226,8 @@ pub struct ChatTemplateRenderer {
     known_off_efforts: Option<HashSet<String>>,
     /// See [`knows_low_and_high_only`].
     knows_low_and_high_only: bool,
+    /// See [`knows_no_think_and_high_only`].
+    knows_no_think_and_high_only: bool,
     control_tokens: ControlTokens,
     fallback_family: TemplateFamily,
     bos_token: String,
@@ -298,6 +300,9 @@ impl ChatTemplateRenderer {
         let hf_template = hf_template.filter(|s| !s.trim().is_empty());
         let known_off_efforts = hf_template.as_deref().map(known_off_efforts);
         let knows_low_and_high_only = hf_template.as_deref().is_some_and(knows_low_and_high_only);
+        let knows_no_think_and_high_only = hf_template
+            .as_deref()
+            .is_some_and(knows_no_think_and_high_only);
         let hf_template = hf_template
             .map(|tpl| {
                 compile_hf(with_fast_lists(&tpl))
@@ -312,6 +317,7 @@ impl ChatTemplateRenderer {
             hf_uses_tool_call_id,
             known_off_efforts,
             knows_low_and_high_only,
+            knows_no_think_and_high_only,
             control_tokens: ControlTokens::default(),
             fallback_family,
             bos_token,
@@ -519,6 +525,17 @@ impl ChatTemplateRenderer {
             map.insert("reasoning_effort".to_string(), Value::String("low".into()));
             return;
         }
+        if self.knows_no_think_and_high_only {
+            let effort = map.get("reasoning_effort").and_then(Value::as_str);
+            let think = !disabled && effort != Some("no_think") && off_effort.is_none();
+            let word = if think && effort != Some("minimal") {
+                "high"
+            } else {
+                "no_think"
+            };
+            map.insert("reasoning_effort".to_string(), Value::String(word.into()));
+            return;
+        }
         if self.knows_low_and_high_only {
             let lower = map
                 .get("reasoning_effort")
@@ -651,6 +668,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         || tail.ends_with("[THINK]")
         || tail.ends_with("<|content_thinking|>")
         || tail.ends_with("<|channel>thought")
+        || tail.ends_with("<think:opensource>")
     {
         return true;
     }
@@ -661,6 +679,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         "<|turn>model",
         "<|start_header_id|>assistant<|end_header_id|>",
         "[/INST]",
+        "<｜hy_start:opensource｜>assistant",
     ];
     let Some(gen_anchor) = find_last(prompt, GEN_ANCHORS) else {
         return false;
@@ -674,6 +693,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         ),
         ("[THINK]", &["[/THINK]"]),
         ("<think>", &["</think>"]),
+        ("<think:opensource>", &["</think:opensource>"]),
     ];
     let after_gen = &prompt[gen_anchor..];
     THINKING

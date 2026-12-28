@@ -209,6 +209,8 @@ fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
         ParserFamily::Mistral5 => has_mistral_closed_call(active),
         ParserFamily::MuseGlimmer => has_muse_glimmer_closed_call(active),
         ParserFamily::Glm => has_glm_closed_call(active),
+        // No grammar ends this family's turns early.
+        ParserFamily::HyV4 => false,
     }
 }
 
