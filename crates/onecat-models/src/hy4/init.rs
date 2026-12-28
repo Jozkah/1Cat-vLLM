@@ -157,7 +157,7 @@ impl Hy4Rank {
             plan,
             PostKvDeferredReserve {
                 vision_workspace_bytes: 0,
-                graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, 0),
+                graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, steps),
                 prefill_lane_bytes: 0,
                 deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
                 post_kv_fixed_bytes: 2 * of_block + host_tables,
@@ -295,6 +295,7 @@ fn scratch(
     let part = (exchange * heads * LATENT as usize * 2).next_multiple_of(256)
         + (exchange * heads * 4).next_multiple_of(256);
     let inner = shape.dense_inner.max(shape.shared_inner) as usize;
+    let inner = inner.max(c.draft_inner / shape.tp);
     let lookups = tokens.min(NGRAM_ROWS);
 
     let identity = word(tokens, streams * streams)?;

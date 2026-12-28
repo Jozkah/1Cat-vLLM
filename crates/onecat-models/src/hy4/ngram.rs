@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem::{self as ops_mem, MmapReadOnly};
@@ -26,6 +27,10 @@ use super::{Hy4Rank, NGRAM_ROWS, at, at_mut};
 /// Tokens whose rows one thread copies before it is worth starting another.
 const TOKENS_PER_THREAD: usize = 64;
 const MOST_THREADS: usize = 4;
+/// A lookup that takes longer than this for a token reads from the disk. The next ones then ask for all
+/// their rows at once before they copy the first.
+const FROM_DISK: Duration = Duration::from_micros(200);
+const ASK_AHEAD_STEPS: u32 = 256;
 
 struct Table {
     file: Arc<MmapReadOnly>,
@@ -77,6 +82,8 @@ pub(super) struct NgramHost {
     d_valid: DeviceBuffer,
     copied: Event,
     pending: bool,
+    /// Steps left that ask for their rows ahead.
+    ask_ahead: u32,
 }
 
 /// The rows of a token for one table, given the hash numbers of it and of the tokens before it.
@@ -171,6 +178,7 @@ impl NgramHost {
             tables,
             copied: Event::new(sess, false)?,
             pending: false,
+            ask_ahead: ASK_AHEAD_STEPS,
         })
     }
 
@@ -239,6 +247,20 @@ impl NgramHost {
         let (row_bytes, per_order) = (self.row_bytes, self.heads_per_order);
         let threads = tokens.div_ceil(TOKENS_PER_THREAD).clamp(1, MOST_THREADS);
         let share = tokens.div_ceil(threads).max(1);
+        let (ask, started) = (self.ask_ahead > 0, Instant::now());
+        if ask {
+            let mut ids = Vec::with_capacity(heads);
+            for table in &self.tables {
+                for n in numbers.chunks(order) {
+                    ids.clear();
+                    row_ids(table, per_order, n, &mut ids);
+                    for id in &ids {
+                        let at = table.offset + *id as usize * row_bytes;
+                        table.file.will_need(at, row_bytes);
+                    }
+                }
+            }
+        }
         std::thread::scope(|scope| {
             for (table, out) in self
                 .tables
@@ -271,6 +293,11 @@ impl NgramHost {
                 }
             }
         });
+        if started.elapsed() > FROM_DISK * tokens as u32 {
+            self.ask_ahead = ASK_AHEAD_STEPS;
+        } else {
+            self.ask_ahead = self.ask_ahead.saturating_sub(1);
+        }
         for (i, d) in self.d_rows.iter().enumerate() {
             let rows = &self.rows.as_slice()[i * of_table..][..tokens * of_token];
             ops_mem::memcpy_h2d_slice_async(at_mut(d, 0), rows, stream)?;

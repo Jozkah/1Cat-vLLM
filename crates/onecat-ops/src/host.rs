@@ -304,6 +304,20 @@ impl MmapReadOnly {
         self.len
     }
 
+    /// Starts reading the pages of `[offset, offset + len)` that are not in memory yet, without waiting.
+    pub fn will_need(&self, offset: usize, len: usize) {
+        const PAGE: usize = 4096;
+        let start = offset & !(PAGE - 1);
+        let end = offset.saturating_add(len).min(self.len);
+        if start < end {
+            // SAFETY: `start < end <= len`, inside the mapping this value owns; the call only reads ahead.
+            unsafe {
+                let at = self.ptr.add(start) as *mut c_void;
+                let _ = libc::madvise(at, end - start, libc::MADV_WILLNEED);
+            }
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
