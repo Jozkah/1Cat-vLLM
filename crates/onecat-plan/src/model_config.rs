@@ -473,7 +473,7 @@ impl ModelConfig {
                 Default::default()
             },
             hy4: if family == ModelFamily::HyV4Flash {
-                crate::Hy4Config::from_json(text, num_hidden_layers)
+                crate::Hy4Config::from_json(root, text, num_hidden_layers)
             } else {
                 Default::default()
             },

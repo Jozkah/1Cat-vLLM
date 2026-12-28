@@ -88,13 +88,15 @@ pub(crate) fn drafting(
     }
 }
 
+fn number(from: &Value, key: &str, default: usize) -> usize {
+    let v = from.get(key).and_then(Value::as_u64);
+    v.map_or(default, |v| v as usize)
+}
+
 impl Hy4Config {
-    pub fn from_json(text: &Value, num_layers: usize) -> Self {
-        let u = |k: &str, d: usize| {
-            text.get(k)
-                .and_then(Value::as_u64)
-                .map_or(d, |v| v as usize)
-        };
+    /// `root` is the whole config, which has the drafter's settings beside the model's own part, `text`.
+    pub fn from_json(root: &Value, text: &Value, num_layers: usize) -> Self {
+        let u = |k: &str, d: usize| number(text, k, d);
         let f = |k: &str, d: f64| text.get(k).and_then(Value::as_f64).unwrap_or(d);
         let sparse = text
             .get("layer_types")
@@ -136,7 +138,7 @@ impl Hy4Config {
             stream_eps: f("hc_eps", 1e-6) as f32,
             stream_magnitude: f("hc_magnitude", 2.0) as f32,
             ngram: Self::ngram_from_json(text),
-            draft_layers: text
+            draft_layers: root
                 .get("dfly_target_kv_layers")
                 .and_then(Value::as_array)
                 .map(|v| {
@@ -145,18 +147,14 @@ impl Hy4Config {
                         .collect()
                 })
                 .unwrap_or_default(),
-            draft_inner: u("dfly_intermediate_size", 9216),
-            draft_mask: u("dfly_mask_token_id", 0) as i32,
+            draft_inner: number(root, "dfly_intermediate_size", 9216),
+            draft_mask: number(root, "dfly_mask_token_id", 0) as i32,
         }
     }
 
     /// `engram_layer_ids` counts layers from 1, and `engram_layer_head_vocab_sizes` is keyed by them.
     fn ngram_from_json(text: &Value) -> Hy4NgramConfig {
-        let u = |k: &str, d: usize| {
-            text.get(k)
-                .and_then(Value::as_u64)
-                .map_or(d, |v| v as usize)
-        };
+        let u = |k: &str, d: usize| number(text, k, d);
         let ids: Vec<usize> = text
             .get("engram_layer_ids")
             .and_then(Value::as_array)
@@ -260,7 +258,7 @@ mod tests {
 
     #[test]
     fn layers_heads_and_thetas_follow_the_config() {
-        let c = Hy4Config::from_json(&text(), 42);
+        let c = Hy4Config::from_json(&text(), &text(), 42);
         assert_eq!((c.sparse_layers(), c.window_layers()), (12, 30));
         assert!(c.is_sparse(0) && c.is_sparse(1) && !c.is_sparse(2) && c.is_sparse(41));
         assert_eq!((c.heads(1), c.heads(2)), (32, 64));
@@ -271,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_table_is_ordered_by_layer_and_counts_from_zero() {
-        let n = Hy4Config::from_json(&text(), 42).ngram;
+        let n = Hy4Config::from_json(&text(), &text(), 42).ngram;
         assert_eq!(n.layers, [1, 11]);
         assert_eq!((n.heads(), n.row_dim), (16, 96));
         assert_eq!(
@@ -283,9 +281,23 @@ mod tests {
 
     #[test]
     fn cache_bytes() {
-        let c = Hy4Config::from_json(&text(), 42);
+        let c = Hy4Config::from_json(&text(), &text(), 42);
         assert_eq!(c.row_bytes(), 512 + 8 * 4 + 64 * 2);
         // A key of 128 in FP16, a quarter of 128 bytes and two scales.
         assert_eq!(c.token_bytes(), 42 * 672 + 12 * (256 + 34));
+    }
+
+    #[test]
+    fn the_drafters_settings_are_beside_the_models() {
+        let root = serde_json::json!({
+            "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+            "dfly_intermediate_size": 9216,
+            "dfly_mask_token_id": 120009,
+            "text_config": text(),
+        });
+        let c = Hy4Config::from_json(&root, &root["text_config"], 42);
+        assert_eq!(c.draft_layers, [25, 29, 33, 37, 41]);
+        assert!(c.draft_layers.iter().all(|&l| c.is_sparse(l)));
+        assert_eq!((c.draft_inner, c.draft_mask), (9216, 120009));
     }
 }
