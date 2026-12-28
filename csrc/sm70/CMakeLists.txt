@@ -252,6 +252,7 @@ onecat_add_test_if_exists(test_pooled_index "tests/test_pooled_index")
 onecat_add_test_if_exists(test_ngram_rows "tests/test_ngram_rows")
 onecat_add_test_if_exists(test_latent_attention_steps "tests/test_latent_attention_steps")
 onecat_add_test_if_exists(test_hc_plain "tests/test_hc_plain")
+onecat_add_test_if_exists(test_dfly_draft "tests/test_dfly_draft")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")

@@ -440,6 +440,48 @@ OnecatStatus onecat_spec_markov_rnn_step(const OnecatSpecRnnMarkovDesc* desc,
 OnecatStatus onecat_spec_markov_vocab_argmax(
     const OnecatSpecRnnMarkovDesc* desc, OnecatStream stream);
 
+// A DFly drafter's steps: the block's input, what a position's correction reads, and the correction.
+typedef struct OnecatDflyBlockDesc {
+  const void* token_emb_fp16;  // [num_seqs, hidden_size] of the last tokens
+  const void* mask_emb_fp16;  // [hidden_size]
+  const void* fused_fp16;  // [num_seqs, hidden_size]
+  const float* gates_fp32;  // [fused_slots, hidden_size]
+  void* out_fp16;  // [num_seqs, width, hidden_size]
+  int32_t num_seqs;
+  int32_t width;
+  int32_t fused_slots;
+  int32_t hidden_size;
+} OnecatDflyBlockDesc;
+
+OnecatStatus onecat_dfly_block_fp16(const OnecatDflyBlockDesc* desc, OnecatStream stream);
+
+typedef struct OnecatDflyPairDesc {
+  const void* a_fp16;  // [num_seqs, a_row_stride, hidden_size], of which the first row counts
+  const void* a_norm_fp16;  // [hidden_size]
+  const void* b_fp16;  // [num_seqs, hidden_size]
+  const void* b_norm_fp16;  // [hidden_size]
+  void* out_fp16;  // [num_seqs, 2, hidden_size], both RMS-normed
+  int32_t num_seqs;
+  int32_t a_row_stride;  // rows from one sequence to the next
+  int32_t hidden_size;
+  float eps;
+} OnecatDflyPairDesc;
+
+OnecatStatus onecat_dfly_pair_fp16(const OnecatDflyPairDesc* desc, OnecatStream stream);
+
+typedef struct OnecatDflyDeltaDesc {
+  const void* gate_up_fp16;  // [num_seqs, 2, inner_size]: the gate, then what it gates
+  const void* down_fp16;  // [rank_dim, down_stride], of which a row's first inner_size count
+  void* out_fp16;  // [num_seqs, rank_dim]
+  int32_t num_seqs;
+  int32_t inner_size;
+  int32_t rank_dim;
+  int32_t down_stride;
+  float scale;
+} OnecatDflyDeltaDesc;
+
+OnecatStatus onecat_dfly_delta_fp16(const OnecatDflyDeltaDesc* desc, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

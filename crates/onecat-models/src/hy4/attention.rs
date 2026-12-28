@@ -3,7 +3,7 @@
 //! The attention block. Every rank has a quarter of the heads and of the cached blocks: the ranks
 //! exchange queries, each reads its own blocks for all heads, and they send the partial sums back.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
@@ -28,28 +28,43 @@ const ONE_TRIP_ROWS: usize = 20;
 const DIRECT_ROWS: usize = 40;
 
 impl Hy4Rank {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_attention(
         &self,
-        sess: &Session,
-        comm: Option<&Comm>,
+        ranks: (&Session, Option<&Comm>),
         flow: &mut Flow,
         (layer, cache): (&Layer, &Cache),
         dims: GraphCaptureDims,
         lists_done: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (s, rows, w) = (&self.s, dims.num_tokens, &layer.attn);
-        let work = (s.work.as_mut_ptr(), s.work.len());
+        let (s, w) = (&self.s, &layer.attn);
         let streams = (at(&s.streams, 0), at_mut(&s.normed, 0));
-        self.read_streams(
-            flow,
-            &layer.attn_mix,
-            layer.attn_norm,
-            streams,
-            rows,
-            stream,
-        )?;
+        let (mix, rows) = (&layer.attn_mix, dims.num_tokens);
+        self.read_streams(flow, mix, layer.attn_norm, streams, rows, stream)?;
+        let given = if w.index.is_some() {
+            None
+        } else {
+            Some((at(&s.recent, 0), self.cfg.window as i32))
+        };
+        self.attention(ranks, w, cache, given, dims, lists_done, stream)?;
+        self.write_streams(flow, ranks.1, w.out_norm, rows, stream)
+    }
+
+    /// This rank's part of the block's output, into `s.out`, from the normed input in `s.normed`. `given`: the
+    /// tokens that every row reads and how many places a row has for them. Without it the index picks them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention(
+        &self,
+        (sess, comm): (&Session, Option<&Comm>),
+        w: &Attention,
+        cache: &Cache,
+        given: Option<(DevicePtr, i32)>,
+        dims: GraphCaptureDims,
+        lists_done: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (s, rows) = (&self.s, dims.num_tokens);
+        let work = (s.work.as_mut_ptr(), s.work.len());
         let x = at(&s.normed, 0);
         // The three or five projections of the block's input, then those of the normed query latent.
         let short = short::fits(rows);
@@ -111,14 +126,15 @@ impl Hy4Rank {
             stream,
         )?;
 
-        let (list, topk) = match (&w.index, &cache.index) {
-            (Some(index), Some(keys)) => {
+        let list = match (given, &w.index, &cache.index) {
+            (Some(list), _, _) => list,
+            (None, Some(index), Some(keys)) => {
                 self.run_index(sess, comm, index, keys, dims, lists_done, stream)?;
                 (at(&s.found, 0), TOPK)
             }
-            _ => (at(&s.recent, 0), self.cfg.window as i32),
+            _ => bail!("nothing says which tokens the block reads"),
         };
-        self.attend(sess, comm, w, cache, (list, topk), dims, stream)?;
+        self.attend(sess, comm, w, cache, list, dims, stream)?;
 
         self.by_head(
             sess,
@@ -144,8 +160,7 @@ impl Hy4Rank {
             work.0,
             work.1,
             stream,
-        )?;
-        self.write_streams(flow, comm, w.out_norm, rows, stream)
+        )
     }
 
     /// Rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.

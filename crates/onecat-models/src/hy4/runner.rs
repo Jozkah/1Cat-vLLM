@@ -123,15 +123,8 @@ impl ModelRunner for Hy4Rank {
                 self.settle(&mut flow, rows, stream)?;
                 self.run_ngram(sess, l, ngram, rows, stream)?;
             }
-            self.run_attention(
-                sess,
-                comm,
-                &mut flow,
-                (layer, cache),
-                dims,
-                lists_done,
-                stream,
-            )?;
+            let of_layer = (layer, cache);
+            self.run_attention((sess, comm), &mut flow, of_layer, dims, lists_done, stream)?;
             lists_done |= layer.attn.index.is_some();
             self.run_ffn(sess, comm, &mut flow, layer, rows, stream)?;
         }

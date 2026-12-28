@@ -7364,6 +7364,18 @@ crate::onecat_ffi_dispatch! {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_dfly_block_fp16(
+        desc: *const OnecatDflyBlockDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dfly_pair_fp16(
+        desc: *const OnecatDflyPairDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dfly_delta_fp16(
+        desc: *const OnecatDflyDeltaDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_plain_step_fp16(
         desc: *const OnecatHcPlainStepDesc,
         stream: OnecatStream,
@@ -9647,6 +9659,94 @@ impl Default for OnecatNgramGateOffsetsDesc {
             num_tokens: 0,
             streams: 0,
             hidden: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDflyBlockDesc {
+    pub token_emb_fp16: *const c_void,
+    pub mask_emb_fp16: *const c_void,
+    pub fused_fp16: *const c_void,
+    pub gates_fp32: *const f32,
+    pub out_fp16: *mut c_void,
+    pub num_seqs: i32,
+    pub width: i32,
+    pub fused_slots: i32,
+    pub hidden_size: i32,
+}
+
+impl Default for OnecatDflyBlockDesc {
+    fn default() -> Self {
+        Self {
+            token_emb_fp16: std::ptr::null(),
+            mask_emb_fp16: std::ptr::null(),
+            fused_fp16: std::ptr::null(),
+            gates_fp32: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            num_seqs: 0,
+            width: 0,
+            fused_slots: 0,
+            hidden_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDflyPairDesc {
+    pub a_fp16: *const c_void,
+    pub a_norm_fp16: *const c_void,
+    pub b_fp16: *const c_void,
+    pub b_norm_fp16: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub num_seqs: i32,
+    pub a_row_stride: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+}
+
+impl Default for OnecatDflyPairDesc {
+    fn default() -> Self {
+        Self {
+            a_fp16: std::ptr::null(),
+            a_norm_fp16: std::ptr::null(),
+            b_fp16: std::ptr::null(),
+            b_norm_fp16: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            num_seqs: 0,
+            a_row_stride: 0,
+            hidden_size: 0,
+            eps: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDflyDeltaDesc {
+    pub gate_up_fp16: *const c_void,
+    pub down_fp16: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub num_seqs: i32,
+    pub inner_size: i32,
+    pub rank_dim: i32,
+    pub down_stride: i32,
+    pub scale: f32,
+}
+
+impl Default for OnecatDflyDeltaDesc {
+    fn default() -> Self {
+        Self {
+            gate_up_fp16: std::ptr::null(),
+            down_fp16: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            num_seqs: 0,
+            inner_size: 0,
+            rank_dim: 0,
+            down_stride: 0,
+            scale: 0.0,
         }
     }
 }

@@ -13783,6 +13783,151 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatNgramGateOffsetsDesc, hidden),
     ),
     (
+        "OnecatDflyBlockDesc",
+        None,
+        size_of::<ffi::OnecatDflyBlockDesc>(),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("token_emb_fp16"),
+        offset_of!(ffi::OnecatDflyBlockDesc, token_emb_fp16),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("mask_emb_fp16"),
+        offset_of!(ffi::OnecatDflyBlockDesc, mask_emb_fp16),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("fused_fp16"),
+        offset_of!(ffi::OnecatDflyBlockDesc, fused_fp16),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("gates_fp32"),
+        offset_of!(ffi::OnecatDflyBlockDesc, gates_fp32),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatDflyBlockDesc, out_fp16),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatDflyBlockDesc, num_seqs),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("width"),
+        offset_of!(ffi::OnecatDflyBlockDesc, width),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("fused_slots"),
+        offset_of!(ffi::OnecatDflyBlockDesc, fused_slots),
+    ),
+    (
+        "OnecatDflyBlockDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatDflyBlockDesc, hidden_size),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        None,
+        size_of::<ffi::OnecatDflyPairDesc>(),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("a_fp16"),
+        offset_of!(ffi::OnecatDflyPairDesc, a_fp16),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("a_norm_fp16"),
+        offset_of!(ffi::OnecatDflyPairDesc, a_norm_fp16),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("b_fp16"),
+        offset_of!(ffi::OnecatDflyPairDesc, b_fp16),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("b_norm_fp16"),
+        offset_of!(ffi::OnecatDflyPairDesc, b_norm_fp16),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatDflyPairDesc, out_fp16),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatDflyPairDesc, num_seqs),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("a_row_stride"),
+        offset_of!(ffi::OnecatDflyPairDesc, a_row_stride),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatDflyPairDesc, hidden_size),
+    ),
+    (
+        "OnecatDflyPairDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatDflyPairDesc, eps),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        None,
+        size_of::<ffi::OnecatDflyDeltaDesc>(),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("gate_up_fp16"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, gate_up_fp16),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("down_fp16"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, down_fp16),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, out_fp16),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, num_seqs),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("inner_size"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, inner_size),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("rank_dim"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, rank_dim),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("down_stride"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, down_stride),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, scale),
+    ),
+    (
         "OnecatHcPlainStepDesc",
         None,
         size_of::<ffi::OnecatHcPlainStepDesc>(),

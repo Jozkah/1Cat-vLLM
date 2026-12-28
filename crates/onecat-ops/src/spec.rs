@@ -653,6 +653,24 @@ pub fn spec_selector_score_and_walk_greedy(
     Ok(())
 }
 
+#[inline]
+pub fn dfly_block_fp16(desc: &ffi::OnecatDflyBlockDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dfly_block_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dfly_pair_fp16(desc: &ffi::OnecatDflyPairDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dfly_pair_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dfly_delta_fp16(desc: &ffi::OnecatDflyDeltaDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dfly_delta_fp16(desc, stream) })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
