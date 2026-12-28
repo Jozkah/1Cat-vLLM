@@ -10,8 +10,11 @@
 //     the residual of all rows;
 //   - four steps in a row without a host sync, the later ones on the output of
 //     the first ones, while another rank comes late to every step;
-//   - parts of different sizes, with fewer rows than ranks, and rows that begin
-//     anywhere in the buffers;
+//   - in every other step a rank finishes its rows in the middle of the other
+//     part's way, in the others onecat_comm_all_reduce_end does it;
+//   - parts of different sizes, with fewer rows than ranks, more than a staging
+//     buffer holds, and rows that begin anywhere in the buffers; more than both
+//     buffers hold are refused;
 //   - an abort ends a call that waits for a rank which does not come.
 //
 // Needs GPUs 0 and 1 (and 2 and 3) with NVLink between them all; exit code 77
@@ -55,7 +58,7 @@ constexpr Case kCases[] = {
     {1, 130, 128, 2048, false, false},  {0, 257, 256, 5120, true, false},
     {3, 512, 511, 8192, true, true},    {0, 1000, 648, 6656, true, true},
     {0, 1023, 1024, 3872, false, true}, {0, 2048, 2048, 6656, true, true},
-    {0, 2048, 2045, 6656, true, false},
+    {0, 2048, 2045, 6656, true, false}, {0, 2304, 1792, 6656, true, true},
 };
 
 #define REQUIRE(cond, ...)                                               \
@@ -189,6 +192,19 @@ class Group {
     return ok;
   }
 
+  // One rank asks for more rows than its staging buffers hold.
+  bool refuses() {
+    const Rank& k = ranks_[0];
+    const Case c{0, W_ == 4 ? 3364 : 5044, 1, 6656, true, true};
+    const OnecatCommSandwichNormDesc d = desc(k, c, 0);
+    uint64_t token = 0;
+    REQUIRE(onecat_comm_sandwich_norm_begin(k.comm, &d, nullptr, k.stream,
+                                            &token) == ONECAT_ERR_UNSUPPORTED &&
+                token == 0,
+            "%d rows are not refused", c.part_a);
+    return true;
+  }
+
   // Rank 0 waits for a rank that never comes until rank 1 aborts the group.
   bool aborts() {
     const Case c{0, 64, 64, 1024, true, true};
@@ -306,11 +322,27 @@ class Group {
             // reads it behind some layers.
             void* all = s + 1 == kSteps ? k.residual_out + part_offset(c, part)
                                         : nullptr;
+            const bool early = s % 2 == 0;
+            if (part == 1 && early) {
+              REQUIRE_OK(onecat_comm_sandwich_norm_finish(k.comm, token[0],
+                                                          k.stream));
+            }
             REQUIRE_OK(onecat_comm_sandwich_norm_begin(k.comm, &d, all,
                                                        k.stream, &token[part]));
+            if (part == 1 && early) {
+              REQUIRE_OK(
+                  onecat_comm_all_reduce_end(k.comm, token[0], k.stream));
+              REQUIRE_OK(onecat_comm_sandwich_norm_finish(k.comm, token[1],
+                                                          k.stream));
+              REQUIRE(onecat_comm_sandwich_norm_finish(
+                          k.comm, token[1], k.stream) == ONECAT_ERR_INVALID_ARG,
+                      "rows were finished twice");
+            }
           }
           if (r == (s + 2) % W_) late_kernel<<<1, 1, 0, cs>>>(500'000LL);
-          REQUIRE_OK(onecat_comm_all_reduce_end(k.comm, token[0], k.stream));
+          if (s % 2 != 0) {
+            REQUIRE_OK(onecat_comm_all_reduce_end(k.comm, token[0], k.stream));
+          }
           REQUIRE_OK(onecat_comm_all_reduce_end(k.comm, token[1], k.stream));
         } else {
           for (int part = 0; part < 2; ++part) {
@@ -381,6 +413,7 @@ int main() {
       return world == 2 ? 77 : (ok ? 0 : 1);
     }
     for (const Case& c : kCases) ok = g.run(c) && ok;
+    ok = g.refuses() && ok;
     ok = g.aborts() && ok;
   }
   std::printf(ok ? "test_sandwich_norm_begin: all passed\n"

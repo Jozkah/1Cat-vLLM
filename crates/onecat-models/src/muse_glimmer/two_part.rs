@@ -13,9 +13,9 @@ use onecat_ops::{
 use crate::LinearWeight;
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{
-    LayerCancelPacer, PagedKvArena, PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf,
-    TwoPartPlan, TwoPartPolicy, TwoPartSublayer, TwoPartWsPartition, own_rows_serve,
-    run_two_part_layers,
+    LayerCancelPacer, OwnRows, PagedKvArena, PartSliceMeta, TwoPartDeviceMeta, TwoPartId,
+    TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, TwoPartWsPartition,
+    own_rows_serve, run_two_part_layers,
 };
 
 use super::attention::{StepShape, write_kv_and_attend};
@@ -244,7 +244,7 @@ pub(super) fn run_layers_in_two_parts(
             (_, None) => (l.post_feedforward_layernorm, sh.final_norm, false),
         }
     };
-    let own_rows = |layer, sublayer, part| {
+    let norms = |layer, sublayer, part| {
         let (post, next, next_gemma) = norms_behind(layer, sublayer);
         // The drafter reads the residual behind some layers, of all rows.
         let tap = taps
@@ -266,7 +266,9 @@ pub(super) fn run_layers_in_two_parts(
         let all_rows = tap.map(|t| DeviceMutPtr::from_buf_offset(t, first_byte(part)));
         (desc, all_rows.unwrap_or(DeviceMutPtr::null()))
     };
-    let owned = own_rows_serve(comm, sh.tp_size, sh.hidden_size);
+    let own_rows = OwnRows::new(&norms);
+    let most = (staged.plan.part_a.num_tokens).max(staged.plan.part_b.num_tokens);
+    let owned = own_rows_serve(comm, sh.tp_size, most, sh.hidden_size);
     run_two_part_layers(
         comm,
         sh.layers.len(),
@@ -282,6 +284,7 @@ pub(super) fn run_layers_in_two_parts(
             (attention.part, attention.rows) = (part, slice.num_tokens);
             let input = hidden(part).as_const();
             attention.first(&l.qkvg_proj, input, DeviceMutPtr::from_buf(&sc.d_gate_up))?;
+            own_rows.finish(comm, stream)?;
             split_qkvg(sc, slice.num_tokens, q_dim, kv_dim, stream)?;
             let (ws_ptr, ws_bytes) = attention.between(ATTENTION_BYTES);
             write_kv_and_attend(
@@ -312,6 +315,7 @@ pub(super) fn run_layers_in_two_parts(
                 DeviceMutPtr::from_buf(&sc.d_mlp_mid),
             );
             mlp.first(&l.mlp_gate_up_proj, hidden(part).as_const(), fused)?;
+            own_rows.finish(comm, stream)?;
             ops_norm::silu_and_mul_fp16(fused.as_const(), mid, rows, sh.inter_local, 0.0, stream)?;
             mlp.last(&l.mlp_down_proj, mid.as_const(), hidden(part))
         },

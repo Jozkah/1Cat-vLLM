@@ -84,7 +84,7 @@ pub use two_part_prefill::{
     PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy,
     TwoPartSublayer, TwoPartWsPartition, run_two_part_layers,
 };
-pub use two_part_rows::{OwnRowsNorm, own_rows_serve};
+pub use two_part_rows::{OwnRows, own_rows_serve};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 
 use anyhow::{Result, bail};

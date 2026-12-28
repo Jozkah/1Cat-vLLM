@@ -474,6 +474,25 @@ OnecatStatus onecat_comm_sandwich_norm_begin(
                                                out_token);
 }
 
+OnecatStatus onecat_comm_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                              OnecatStream stream) {
+  if (!comm || !stream) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (token == 0u) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: requires local P2P communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_sandwich_norm_finish(comm, token, stream);
+}
+
 OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
                                         OnecatStream stream) {
   if (!comm) {

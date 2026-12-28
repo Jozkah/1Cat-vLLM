@@ -15,7 +15,7 @@ use onecat_ops::{
 
 use crate::StepInput;
 use crate::blocks::LayerCancelPacer;
-use crate::blocks::two_part_rows::{OwnRowsNorm, cut_by_waves};
+use crate::blocks::two_part_rows::{OwnRows, cut_by_waves};
 
 /// Minimum token count to activate two-part prefill on PCIe transports (Host-Mapped & Direct P2P).
 pub const TWO_PART_MIN_TOKENS_PCIE: i32 = 256;
@@ -509,7 +509,7 @@ pub fn run_two_part_layers<FA, FM, FN, FC>(
     num_tokens: i32,
     pacer: &mut LayerCancelPacer<'_>,
     stream: OnecatStream,
-    own_rows: Option<OwnRowsNorm<'_>>,
+    own_rows: Option<&OwnRows<'_>>,
     mut run_attn: FA,
     mut run_mlp: FM,
     mut run_norm_add: FN,
@@ -523,9 +523,8 @@ where
 {
     let h = hidden_size as usize;
     let begin = |layer: usize, sublayer: TwoPartSublayer, part: TwoPartId| {
-        if let Some(norms) = own_rows {
-            let (desc, residual_out) = norms(layer, sublayer, part);
-            return ops_comm::sandwich_norm_begin(comm, &desc, residual_out, stream);
+        if let Some(own_rows) = own_rows {
+            return own_rows.begin(comm, layer, sublayer, part, stream);
         }
         let (first, rows) = match part {
             TwoPartId::A => (0, split_tok),
