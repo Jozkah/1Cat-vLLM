@@ -5,12 +5,13 @@
 //! prepared; the layer projects them to a key for each stream and one value, and adds the value.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use onecat_ops::host::fadvise_willneed;
 use onecat_ops::mem::{self as ops_mem, MmapReadOnly};
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
@@ -33,7 +34,7 @@ const FROM_DISK: Duration = Duration::from_micros(200);
 const ASK_AHEAD_STEPS: u32 = 256;
 
 struct Table {
-    file: Arc<MmapReadOnly>,
+    file: Arc<(MmapReadOnly, File)>,
     offset: usize,
     multipliers: Vec<u64>,
     /// First row and number of rows of every head's bucket.
@@ -109,7 +110,7 @@ impl NgramHost {
             .with_context(|| format!("no ngram.json in '{}'", dir.display()))?;
         let meta: Value = serde_json::from_slice(&raw)?;
         let row_bytes = cfg.row_dim * 2;
-        let mut files: HashMap<PathBuf, Arc<MmapReadOnly>> = HashMap::new();
+        let mut files: HashMap<PathBuf, Arc<(MmapReadOnly, File)>> = HashMap::new();
         let mut tables = Vec::new();
         for (i, buckets) in cfg.buckets.iter().enumerate() {
             let m = &meta["layers"][i];
@@ -117,7 +118,7 @@ impl NgramHost {
             let file = match files.get(&path) {
                 Some(f) => f.clone(),
                 None => {
-                    let f = Arc::new(MmapReadOnly::open_random(&path)?);
+                    let f = Arc::new((MmapReadOnly::open_random(&path)?, File::open(&path)?));
                     files.insert(path, f.clone());
                     f
                 }
@@ -137,7 +138,7 @@ impl NgramHost {
                 .collect();
             if multipliers.len() != cfg.order
                 || buckets.len() != cfg.heads()
-                || offset + first as usize * row_bytes > file.len()
+                || offset + first as usize * row_bytes > file.0.len()
             {
                 bail!("ngram.json does not fit the config or the table of layer {i}");
             }
@@ -256,7 +257,7 @@ impl NgramHost {
                     row_ids(table, per_order, n, &mut ids);
                     for id in &ids {
                         let at = table.offset + *id as usize * row_bytes;
-                        table.file.will_need(at, row_bytes);
+                        fadvise_willneed(&table.file.1, at as i64, row_bytes as i64);
                     }
                 }
             }
@@ -273,7 +274,7 @@ impl NgramHost {
                     .zip(numbers.chunks(share * order));
                 for (out, numbers) in parts {
                     let mut work = move || {
-                        let bytes = &table.file.as_slice()[table.offset..];
+                        let bytes = &table.file.0.as_slice()[table.offset..];
                         let mut ids = Vec::with_capacity(heads);
                         for (out, n) in out.chunks_mut(of_token).zip(numbers.chunks(order)) {
                             ids.clear();
@@ -377,7 +378,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hy4_ngram_{}", std::process::id()));
         fs::write(&dir, [0u8; 64]).unwrap();
         let table = Table {
-            file: Arc::new(MmapReadOnly::open_random(&dir).unwrap()),
+            file: Arc::new((
+                MmapReadOnly::open_random(&dir).unwrap(),
+                File::open(&dir).unwrap(),
+            )),
             offset: 0,
             multipliers: vec![81_853_575_799_317, 39_690_085_502_883, 24_229_915_018_165],
             buckets: vec![(0, 101), (101, 103), (204, 107), (311, 109)],
