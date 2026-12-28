@@ -24,7 +24,7 @@ constexpr int kMixThreads = 256;
 constexpr int kMixWarps = kMixThreads / 32;
 constexpr int kMaxMarkovRank = 512;
 constexpr int kVocabChunkThreads = 128;
-constexpr int kVocabChunkRows = 256;
+constexpr int kVocabChunkRows = 64;
 
 // ============================================================================
 // 1. Logit Softcap + Unpadded Vocabulary Tail Masking (-inf)
@@ -180,15 +180,16 @@ __global__ __launch_bounds__(128, 2) void spec_markov_rnn_step_kernel(
 }
 
 template <bool kBaseFp32>
-__global__ __launch_bounds__(kVocabChunkThreads, 2) void spec_markov_vocab_chunk_kernel(
+__global__ __launch_bounds__(kVocabChunkThreads, 8) void spec_markov_vocab_chunk_kernel(
     const void* __restrict__ base_logits, const half* __restrict__ fold_weight,
     const float* __restrict__ fold_bias, const half* __restrict__ latent_fp16,
     float* __restrict__ part_vals, int32_t* __restrict__ part_ids,
     int32_t num_seqs, int32_t rank_dim, int32_t local_vocab_size,
     int32_t vocab_offset, int32_t num_valid, int32_t base_row_stride,
     int32_t num_chunks, float softcap) {
-  const int32_t chunk = static_cast<int32_t>(blockIdx.x);
-  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  // Blocks beside each other read the same rows for one sequence each.
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  const int32_t chunk = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = threadIdx.x;
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
@@ -491,8 +492,8 @@ OnecatStatus onecat_spec_markov_vocab_argmax(
                                       "onecat_spec_markov_vocab_argmax");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const dim3 grid(static_cast<uint32_t>(num_chunks),
-                  static_cast<uint32_t>(desc->num_seqs));
+  const dim3 grid(static_cast<uint32_t>(desc->num_seqs),
+                  static_cast<uint32_t>(num_chunks));
 
   if (desc->base_logits_fp32) {
     spec_markov_vocab_chunk_kernel<true>
