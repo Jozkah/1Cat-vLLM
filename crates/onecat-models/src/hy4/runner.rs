@@ -292,6 +292,24 @@ impl ModelRunner for Hy4Rank {
             .collect()
     }
 
+    /// A round of one sequence asks for all drafts and then checks as many as the drafter is sure of.
+    fn spec_capture_widths_for_bucket(&self, bucket: usize) -> Vec<usize> {
+        if bucket > 1 {
+            return self.spec_capture_widths();
+        }
+        let shorter = [5, 4, 3, 2, 1]
+            .into_iter()
+            .filter(|&k| k < self.mtp_steps());
+        std::iter::once(self.mtp_steps()).chain(shorter).collect()
+    }
+
+    fn spec_widths_to_ask(&self, bucket: usize, recorded: Vec<usize>) -> Vec<usize> {
+        match recorded.first() {
+            Some(&most) if bucket == 1 => vec![most],
+            _ => recorded,
+        }
+    }
+
     fn set_mtp_capture_width(&mut self, k: usize) {
         if let Some(d) = &mut self.draft {
             d.capture_steps = k.clamp(1, d.steps);

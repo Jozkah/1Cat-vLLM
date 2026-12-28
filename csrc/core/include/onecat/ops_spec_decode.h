@@ -483,6 +483,15 @@ typedef struct OnecatDflyDeltaDesc {
 
 OnecatStatus onecat_dfly_delta_fp16(const OnecatDflyDeltaDesc* desc, OnecatStream stream);
 
+// How sure the drafter is of a position's token: sigmoid(weight . [hidden state, correction] + bias).
+// hidden_fp16 [num_seqs, row_stride, hidden_size], delta_fp16 [positions, num_seqs, rank_dim], weight_fp16
+// [hidden_size + rank_dim]; out_fp32 [positions, num_seqs].
+OnecatStatus onecat_dfly_confidence_fp16(const void* hidden_fp16, const void* delta_fp16,
+                                         const void* weight_fp16, float bias, float* out_fp32,
+                                         int32_t num_seqs, int32_t positions, int32_t row_stride,
+                                         int32_t hidden_size, int32_t rank_dim,
+                                         OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

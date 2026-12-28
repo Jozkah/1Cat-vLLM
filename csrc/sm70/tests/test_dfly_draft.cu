@@ -80,6 +80,12 @@ int main(int argc, char** argv) {
       judge("correction of two parts", n, off, 3e-3);
       if (bench) timed("correction", n, st, [&] { ST(onecat_dfly_delta_fp16(&d, st)); });
     }
+    {
+      const auto h = noise(size_t(n) * W * H, 0.f, 0.3f, 16), delta = noise(size_t(n) * (W - 1) * RANK, 0.f, 1.f, 17), w = noise(H + RANK, 0.f, 0.05f, 18); float* out = up(std::vector<float>(size_t(n) * (W - 1))); double off = 0; const float bias = 0.4f;
+      ST(onecat_dfly_confidence_fp16(up(h), up(delta), up(w), bias, out, n, W - 1, W, H, RANK, st)); const auto got = down(out, size_t(n) * (W - 1));
+      for (int s = 0; s < n; ++s) for (int j = 0; j < W - 1; ++j) { double sum = bias; for (int i = 0; i < H; ++i) sum += double(__half2float(h[(size_t(s) * W + j) * H + i])) * __half2float(w[i]); for (int i = 0; i < RANK; ++i) sum += double(__half2float(delta[(size_t(j) * n + s) * RANK + i])) * __half2float(w[H + i]); off = std::max(off, std::fabs(1 / (1 + std::exp(-sum)) - got[size_t(j) * n + s])); }
+      judge("confidence", n, off, 1e-5);
+    }
     for (int rank : {RANK, 24, 256}) {
       const int vocab = 30208, valid = 30001, first = 60416; const auto base = noise(size_t(n) * 2 * vocab, 0.f, 2.f, 11), w = noise(size_t(vocab) * rank, 0.f, 0.08f, 12), lat = noise(size_t(n) * rank, 0.f, 1.f, 13);
       std::vector<float> bias(vocab); { std::mt19937 g(14); std::normal_distribution<float> d(0.f, 0.3f); for (auto& x : bias) x = d(g); }

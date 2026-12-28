@@ -322,6 +322,12 @@ pub trait ModelRunner: Send {
         self.spec_capture_widths()
     }
 
+    /// Of the widths recorded for a bucket those that the scheduler may ask for. A runner that decides
+    /// by itself how many of a round's drafts it checks leaves the widest one only.
+    fn spec_widths_to_ask(&self, _bucket_size: usize, recorded: Vec<usize>) -> Vec<usize> {
+        recorded
+    }
+
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}

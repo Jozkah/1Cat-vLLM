@@ -7376,6 +7376,19 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatDflyDeltaDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_dfly_confidence_fp16(
+        hidden_fp16: *const c_void,
+        delta_fp16: *const c_void,
+        weight_fp16: *const c_void,
+        bias: f32,
+        out_fp32: *mut f32,
+        num_seqs: i32,
+        positions: i32,
+        row_stride: i32,
+        hidden_size: i32,
+        rank_dim: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_plain_step_fp16(
         desc: *const OnecatHcPlainStepDesc,
         stream: OnecatStream,

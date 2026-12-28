@@ -645,7 +645,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 if ok_ks.contains(&primary_k) {
                     mtp_captured_buckets.push(bucket);
                 }
-                captured_spec_ks.push((bucket, ok_ks));
+                captured_spec_ks.push((bucket, runner.spec_widths_to_ask(bucket, ok_ks)));
             }
         }
         runner.set_mtp_capture_width(max_k);
@@ -654,7 +654,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 if !eager_mtp.contains(&bucket) {
                     let lazy_ks = widths_for(runner.as_ref(), bucket);
                     if !lazy_ks.is_empty() {
-                        captured_spec_ks.push((bucket, lazy_ks));
+                        let asked = runner.spec_widths_to_ask(bucket, lazy_ks);
+                        captured_spec_ks.push((bucket, asked));
                     }
                 }
             }

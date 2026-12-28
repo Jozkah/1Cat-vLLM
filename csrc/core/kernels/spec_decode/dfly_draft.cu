@@ -101,6 +101,34 @@ __global__ __launch_bounds__(kRowsPerBlock * 32, 4) void dfly_delta_kernel(Oneca
   }
 }
 
+// Grid: [positions, sequence].
+__global__ __launch_bounds__(256, 4) void dfly_confidence_kernel(
+    const __half* hidden, const __half* delta, const __half* weight, float bias, float* out,
+    int32_t num_seqs, int32_t row_stride, int32_t h, int32_t rank) {
+  __shared__ float s_sum[8];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int32_t j = static_cast<int32_t>(blockIdx.x), seq = static_cast<int32_t>(blockIdx.y);
+  const __half* x = hidden + (static_cast<int64_t>(seq) * row_stride + j) * h;
+  const __half* d = delta + (static_cast<int64_t>(j) * num_seqs + seq) * rank;
+  float sum = 0.0f;
+  for (int32_t i = tid; i < h; i += 256) {
+    sum = fmaf(__half2float(x[i]), __half2float(weight[i]), sum);
+  }
+  for (int32_t i = tid; i < rank; i += 256) {
+    sum = fmaf(__half2float(d[i]), __half2float(weight[h + i]), sum);
+  }
+#pragma unroll
+  for (int k = 16; k > 0; k >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, k);
+  if (lane == 0) s_sum[warp] = sum;
+  __syncthreads();
+  if (tid == 0) {
+    sum = bias;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sum += s_sum[k];
+    out[static_cast<int64_t>(j) * num_seqs + seq] = 1.0f / (1.0f + expf(-sum));
+  }
+}
+
 OnecatStatus refuse(const char* what) {
   onecat::detail::set_last_error("%s: invalid args", what);
   return ONECAT_ERR_INVALID_ARG;
@@ -152,6 +180,27 @@ OnecatStatus onecat_dfly_delta_fp16(const OnecatDflyDeltaDesc* desc, OnecatStrea
   if (dev.err != cudaSuccess) return onecat::detail::check_cuda(dev.err, what);
   const dim3 grid((desc->rank_dim + kRowsPerBlock - 1) / kRowsPerBlock, desc->num_seqs);
   dfly_delta_kernel<<<grid, kRowsPerBlock * 32, 0, onecat::detail::unwrap_stream(stream)>>>(*desc);
+  return check_kernel_launch(what);
+}
+
+OnecatStatus onecat_dfly_confidence_fp16(const void* hidden_fp16, const void* delta_fp16,
+                                         const void* weight_fp16, float bias, float* out_fp32,
+                                         int32_t num_seqs, int32_t positions, int32_t row_stride,
+                                         int32_t hidden_size, int32_t rank_dim,
+                                         OnecatStream stream) {
+  const char* what = "onecat_dfly_confidence_fp16";
+  if (!hidden_fp16 || !delta_fp16 || !weight_fp16 || !out_fp32 || num_seqs < 0 || positions < 0 ||
+      row_stride < positions || hidden_size <= 0 || rank_dim <= 0) {
+    return refuse(what);
+  }
+  if (num_seqs == 0 || positions == 0) return ONECAT_OK;
+  onecat::detail::ScopedDevice dev(onecat::detail::unwrap_stream_device(stream));
+  if (dev.err != cudaSuccess) return onecat::detail::check_cuda(dev.err, what);
+  dfly_confidence_kernel<<<dim3(positions, num_seqs), 256, 0,
+                           onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const __half*>(hidden_fp16), static_cast<const __half*>(delta_fp16),
+      static_cast<const __half*>(weight_fp16), bias, out_fp32, num_seqs, row_stride, hidden_size,
+      rank_dim);
   return check_kernel_launch(what);
 }
 

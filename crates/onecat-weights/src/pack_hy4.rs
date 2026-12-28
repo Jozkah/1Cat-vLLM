@@ -397,6 +397,15 @@ impl Source<'_> {
                 prepare_rep_fp16_entry(self.store, &format!("{src}.{from}"), format!("draft.{to}"))
             })
             .collect::<Result<Vec<_>>>()?;
+        let head = format!("{src}.confidence_head.proj");
+        let (weight, shape) = self.fp16(&format!("{head}.weight"))?;
+        out.push(rep_fp16(
+            "draft.sure.weight".into(),
+            vec![shape.iter().product()],
+            weight,
+        ));
+        let bias = self.fp32(&format!("{head}.bias"))?;
+        out.push(rep_fp32("draft.sure.bias".into(), vec![1], &bias));
         // The gates of the three positions that the target's hidden state goes into.
         let mut gates = Vec::new();
         for gate in ["gate", "gate1", "gate2"] {

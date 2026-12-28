@@ -30,6 +30,7 @@ use crate::{
 };
 
 use super::ngram::Tokens;
+use super::sure::drafts_to_check;
 use super::weights::{Attention, Mlp, attention, linear, mlp, tensor};
 use super::{Hy4Rank, TOPK, at, at_mut, short};
 
@@ -66,6 +67,9 @@ pub(super) struct Drafter {
     down: DevicePtr,
     out: DevicePtr,
     scale: Vec<f32>,
+    /// The head that says how sure the drafter is of a token.
+    sure_weight: DevicePtr,
+    sure_bias: f32,
     mask: i32,
     pub(super) steps: usize,
     pub(super) seqs: usize,
@@ -76,7 +80,8 @@ pub(super) struct Drafter {
     /// By row of the last pass: what the index picked.
     picked: Vec<DeviceBuffer>,
     slots: DeviceBuffer,
-    /// The last token of every sequence, then the drafts, position after position.
+    /// The last token of every sequence, then the drafts, position after position, then how sure the
+    /// drafter is of each.
     ids: DeviceBuffer,
     lists: DeviceBuffer,
     x: DeviceBuffer,
@@ -86,6 +91,9 @@ pub(super) struct Drafter {
     known: DeviceBuffer,
     delta: DeviceBuffer,
     zeros: DeviceBuffer,
+    /// How sure this rank and all ranks are: they compute the same, but not always to the last bit.
+    sure: DeviceBuffer,
+    all_sure: DeviceBuffer,
 }
 
 impl Drafter {
@@ -128,6 +136,7 @@ impl Drafter {
         let (rank, inner) = (RANK as usize, hidden / tp);
         let vocab = model.vocab_size / tp;
         let scales = tensor(arena, "draft.correct.scale", &[MOST_STEPS])?;
+        let bias = tensor(arena, "draft.sure.bias", &[1])?;
         let (seqs, rows) = (places.min(MOST_SEQS), places.min(MOST_SEQS) * (steps + 1));
         let half = |rows: usize, width: usize| sess.alloc_buffer(rows * width * 2);
         let list = |rows: usize| -> Result<Vec<DeviceBuffer>> {
@@ -149,6 +158,8 @@ impl Drafter {
             down: tensor(arena, "draft.correct.down.weight", &[rank, hidden])?,
             out: tensor(arena, "draft.correct.out.weight", &[vocab, rank])?,
             scale: ops_mem::read_device_vec(scales, MOST_STEPS, stream)?,
+            sure_weight: tensor(arena, "draft.sure.weight", &[hidden + rank])?,
+            sure_bias: ops_mem::read_device_vec(bias, 1, stream)?[0],
             mask: c.draft_mask,
             steps,
             seqs,
@@ -157,14 +168,16 @@ impl Drafter {
             picks: list(seqs)?,
             picked: list(rows)?,
             slots: sess.alloc_zeroed(seqs * 4, stream)?,
-            ids: sess.alloc_zeroed(rows * 4, stream)?,
+            ids: sess.alloc_zeroed(2 * rows * 4, stream)?,
             lists: sess.alloc_buffer(rows * TOPK as usize * 4)?,
             x: half(rows, hidden)?,
             pair: half(seqs, 2 * hidden)?,
             before: half(seqs, hidden)?,
             known: half(rows, 2 * inner)?,
-            delta: half(seqs, rank)?,
+            delta: half(rows, rank)?,
             zeros: sess.alloc_zeroed(vocab * 4, stream)?,
+            sure: sess.alloc_zeroed(rows * 4, stream)?,
+            all_sure: sess.alloc_zeroed(tp * rows * 4, stream)?,
             layers,
         }))
     }
@@ -426,8 +439,11 @@ impl Hy4Rank {
         self.norm_rows(hidden, d.pair_hidden_norm, normed, rows, stream)?;
         let known = at_mut(&d.known, 0);
         self.half_correction(sess, at(&s.normed, 0), &d.from_hidden, known, rows, stream)?;
-        for j in 0..width as usize - 1 {
+        let drafts = width as usize - 1;
+        for j in 0..drafts {
             let last = at(&d.ids, j * seqs * 4);
+            let of_delta = j * seqs * RANK as usize * 2;
+            let delta = at_mut(&d.delta, of_delta);
             let before = at_mut(&d.before, 0);
             self.embed.lookup(comm, last, before, n, stream)?;
             self.norm_rows(at(&d.before, 0), d.pair_token_norm, normed, n, stream)?;
@@ -438,7 +454,7 @@ impl Hy4Rank {
                     gate_up_fp16: s.gate_up.as_ptr(),
                     plus_fp16: at(&d.known, j * 2 * inner as usize * 2).as_ptr(),
                     down_fp16: d.down.byte_add(head.rank * inner as usize * 2).as_ptr(),
-                    out_fp16: d.delta.as_mut_ptr(),
+                    out_fp16: delta.as_mut_ptr(),
                     num_seqs: n,
                     inner_size: inner,
                     rank_dim: RANK,
@@ -451,8 +467,8 @@ impl Hy4Rank {
             if shape.tp > 1 {
                 ops_comm::all_reduce(
                     require_comm(comm, "the drafter's correction")?,
-                    at(&d.delta, 0),
-                    at_mut(&d.delta, 0),
+                    at(&d.delta, of_delta),
+                    delta,
                     seqs * RANK as usize,
                     OnecatDtype::ONECAT_DTYPE_FP16,
                     stream,
@@ -460,7 +476,7 @@ impl Hy4Rank {
             }
             ops_spec::spec_markov_vocab_argmax(
                 &OnecatSpecRnnMarkovDesc {
-                    latent_out_fp16: d.delta.as_mut_ptr(),
+                    latent_out_fp16: delta.as_mut_ptr(),
                     base_logits: at(&head.d_logits, j * vocab * 2).as_ptr(),
                     fold_weight_fp16: d.out.as_ptr(),
                     fold_bias_fp32: at(&d.zeros, 0).as_typed_ptr::<f32>(),
@@ -480,6 +496,27 @@ impl Hy4Rank {
             let to = at_mut(&d.ids, (j + 1) * seqs * 4);
             head.finish_greedy_argmax(comm, n, to, true, true, false, stream)?;
         }
+        ops_spec::dfly_confidence_fp16(
+            (hidden, at(&d.delta, 0), d.sure_weight, d.sure_bias),
+            at_mut(&d.sure, 0),
+            (n, width - 1, width, shape.hidden, RANK),
+            stream,
+        )?;
+        let (bytes, mut sure) = (drafts * seqs * 4, at(&d.sure, 0));
+        if shape.tp > 1 {
+            // Every rank goes by the first one's.
+            ops_comm::all_gather(
+                require_comm(comm, "the drafter's confidence")?,
+                sure,
+                at_mut(&d.all_sure, 0),
+                bytes,
+                OnecatDtype::ONECAT_DTYPE_UINT8,
+                stream,
+            )?;
+            sure = at(&d.all_sure, 0);
+        }
+        let to = at_mut(&d.ids, (drafts + 1) * seqs * 4);
+        ops_mem::memcpy_d2d_async(to, sure, bytes, stream)?;
         Ok(())
     }
 
@@ -539,12 +576,19 @@ impl Hy4Rank {
         } else {
             self.draft(ranks, d, dims, stream)?;
         }
-        let picked: Vec<i32> = ops_mem::read_device_vec(at(&d.ids, seqs * 4), seqs * k, stream)?;
+        let words: Vec<i32> = ops_mem::read_device_vec(at(&d.ids, seqs * 4), 2 * seqs * k, stream)?;
+        let (picked, sure) = words.split_at(seqs * k);
         for (s, drafts) in drafts.chunks_exact_mut(k).enumerate() {
             for (j, t) in drafts.iter_mut().enumerate() {
                 *t = picked[j * seqs + s];
             }
         }
+        let checked = if recorded && seqs == 1 {
+            let sure: Vec<f32> = sure.iter().map(|&w| f32::from_bits(w as u32)).collect();
+            self.narrow(graphs, &sure, most, stream)?
+        } else {
+            k
+        };
 
         // The check reads the same places; only the tokens are others, and the rows of the n-gram table.
         let mut tokens = vec![0; seqs * width];
@@ -566,8 +610,11 @@ impl Hy4Rank {
             };
             ngram.prepare(&step, seqs * width, stream)?;
         }
+        // No token is -1: what the target says at the last checked row is taken, and nothing after it.
+        drafts[checked..k].fill(-1);
         if recorded {
-            graphs.launch(spec_graph_key(MTP_VERIFY_GRAPH_BASE, seqs, k, most), stream)?;
+            let key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, seqs, checked, most);
+            graphs.launch(key, stream)?;
         } else {
             self.pass(ranks.0, ranks.1, dims, None, stream)?;
         }
@@ -579,6 +626,25 @@ impl Hy4Rank {
         head.finish_greedy_argmax(ranks.1, rows, best, true, true, false, stream)?;
         let best = at(&head.d_verify_tokens, 0);
         Ok((drafts, ops_mem::read_device_vec(best, n * width, stream)?))
+    }
+
+    /// How many drafts of a single sequence the check reads, for as many as there is a graph for. Its
+    /// inputs are the first rows of those that were sent for all.
+    fn narrow(
+        &self,
+        graphs: &GraphCache,
+        sure: &[f32],
+        most: usize,
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        let there = |&k: &usize| graphs.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, 1, k, most));
+        let widths: Vec<usize> = (1..=sure.len()).filter(there).collect();
+        let checked = drafts_to_check(sure, &widths).unwrap_or(sure.len());
+        if checked < sure.len() {
+            let ends = at_mut(&self.step_io.d_query_start_loc, 0);
+            ops_mem::memcpy_h2d_slice_async(ends, &[0, checked as i32 + 1], stream)?;
+        }
+        Ok(checked)
     }
 
     /// Sends a round's inputs. The drafter's pass and the check have the same but for the tokens.

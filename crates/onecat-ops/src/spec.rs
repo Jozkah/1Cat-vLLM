@@ -671,6 +671,32 @@ pub fn dfly_delta_fp16(desc: &ffi::OnecatDflyDeltaDesc, stream: OnecatStream) ->
     Ok(())
 }
 
+/// How sure a DFly drafter is of its tokens. `input`: hidden states, corrections, the head's weight and
+/// bias; `sizes`: sequences, positions, rows from one sequence to the next, hidden size, rank.
+pub fn dfly_confidence_fp16(
+    input: (DevicePtr, DevicePtr, DevicePtr, f32),
+    out: DeviceMutPtr,
+    sizes: (i32, i32, i32, i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dfly_confidence_fp16(
+            input.0.as_ptr(),
+            input.1.as_ptr(),
+            input.2.as_ptr(),
+            input.3,
+            out.as_typed_mut_ptr::<f32>(),
+            sizes.0,
+            sizes.1,
+            sizes.2,
+            sizes.3,
+            sizes.4,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
