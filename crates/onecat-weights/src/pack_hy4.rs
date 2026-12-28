@@ -292,10 +292,8 @@ impl Source<'_> {
         ])
     }
 
-    fn sharded(&self, l: usize) -> Result<Vec<PreparedShardedEntry>> {
-        let (src, dst) = (format!("model.layers.{l}"), format!("layers.{l}"));
-        let (a, b) = (format!("{src}.self_attn"), format!("{dst}.self_attn"));
-        let heads = self.cfg.hy4.heads(l);
+    /// The parts of a layer's attention that belong to heads.
+    fn heads(&self, a: &str, b: &str, heads: usize) -> Result<Vec<PreparedShardedEntry>> {
         let mut out = vec![
             self.by_rows(
                 &format!("{a}.q_b_proj.weight"),
@@ -307,7 +305,7 @@ impl Source<'_> {
             )?,
             self.by_cols(&format!("{a}.o_proj.weight"), format!("{b}.o_proj.weight"))?,
         ];
-        out.extend(self.key_value(&a, &b, heads)?);
+        out.extend(self.key_value(a, b, heads)?);
         let sink = self.fp32(&format!("{a}.learnable_sink_param"))?;
         if sink.len() != heads {
             bail!(
@@ -322,6 +320,23 @@ impl Source<'_> {
             shape: vec![(heads / self.tp) as i64],
             per_rank: sink.chunks(heads / self.tp).map(f32_bytes).collect(),
         });
+        Ok(out)
+    }
+
+    fn mlp(&self, from: &str, to: &str) -> Result<[PreparedShardedEntry; 2]> {
+        Ok([
+            self.gate_up(from, format!("{to}.gate_up_proj.weight"))?,
+            self.by_cols(
+                &format!("{from}.down_proj.weight"),
+                format!("{to}.down_proj.weight"),
+            )?,
+        ])
+    }
+
+    fn sharded(&self, l: usize) -> Result<Vec<PreparedShardedEntry>> {
+        let (src, dst) = (format!("model.layers.{l}"), format!("layers.{l}"));
+        let (a, b) = (format!("{src}.self_attn"), format!("{dst}.self_attn"));
+        let mut out = self.heads(&a, &b, self.cfg.hy4.heads(l))?;
         let (from, to) = if l < self.cfg.hy4.dense_layers {
             (format!("{src}.mlp"), format!("{dst}.mlp"))
         } else {
@@ -330,12 +345,94 @@ impl Source<'_> {
                 format!("{dst}.mlp.shared"),
             )
         };
-        out.push(self.gate_up(&from, format!("{to}.gate_up_proj.weight"))?);
-        out.push(self.by_cols(
-            &format!("{from}.down_proj.weight"),
-            format!("{to}.down_proj.weight"),
-        )?);
+        out.extend(self.mlp(&from, &to)?);
         Ok(out)
+    }
+
+    /// The drafter (`dfly_layers`): what every rank holds of it.
+    fn draft_replicated(&self, layers: usize) -> Result<Vec<PreparedRepEntry>> {
+        let src = "model.dfly_layers";
+        let mut names = Vec::new();
+        for l in 0..layers {
+            for n in [
+                "self_attn.q_a_proj.weight",
+                "self_attn.kv_a_proj_with_mqa.weight",
+                "self_attn.q_a_layernorm.weight",
+                "self_attn.kv_a_layernorm.weight",
+                "self_attn.post_proj_norm.weight",
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+            ] {
+                names.push((format!("{l}.{n}"), format!("layers.{l}.{n}")));
+            }
+        }
+        for (from, to) in [
+            ("mtp_fusion.enorm.weight", "fuse.token_norm.weight"),
+            ("mtp_fusion.hnorm.weight", "fuse.hidden_norm.weight"),
+            ("mtp_fusion.eh_proj.weight", "fuse.proj.weight"),
+            (
+                "logit_correction.embed_norm.weight",
+                "correct.token_norm.weight",
+            ),
+            (
+                "logit_correction.hidden_norm.weight",
+                "correct.hidden_norm.weight",
+            ),
+            ("logit_correction.gate_proj.weight", "correct.gate.weight"),
+            ("logit_correction.up_proj.weight", "correct.up.weight"),
+            ("logit_correction.down_proj.weight", "correct.down.weight"),
+            ("final_norm.weight", "norm.weight"),
+        ] {
+            names.push((from.to_string(), to.to_string()));
+        }
+        let mut out = names
+            .into_iter()
+            .map(|(from, to)| {
+                prepare_rep_fp16_entry(self.store, &format!("{src}.{from}"), format!("draft.{to}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The gates of the three positions that the target's hidden state goes into.
+        let mut gates = Vec::new();
+        for gate in ["gate", "gate1", "gate2"] {
+            gates.extend(self.fp32(&format!("{src}.mtp_fusion.{gate}"))?);
+        }
+        let scale = self.fp32(&format!("{src}.logit_correction.slot_scale"))?;
+        out.push(rep_fp32(
+            "draft.fuse.gates".into(),
+            vec![3, gates.len() / 3],
+            &gates,
+        ));
+        out.push(rep_fp32(
+            "draft.correct.scale".into(),
+            vec![scale.len()],
+            &scale,
+        ));
+        Ok(out)
+    }
+
+    fn draft_sharded(&self, layers: usize) -> Result<Vec<PreparedShardedEntry>> {
+        let src = "model.dfly_layers";
+        let mut out = vec![self.by_rows(
+            &format!("{src}.logit_correction.out_proj.weight"),
+            "draft.correct.out.weight".into(),
+        )?];
+        for l in 0..layers {
+            let (from, to) = (format!("{src}.{l}"), format!("draft.layers.{l}"));
+            let (a, b) = (format!("{from}.self_attn"), format!("{to}.self_attn"));
+            out.extend(self.heads(&a, &b, self.cfg.hy4.sparse_heads)?);
+            out.extend(self.mlp(&format!("{from}.mlp"), &format!("{to}.mlp"))?);
+        }
+        Ok(out)
+    }
+
+    /// Layers of the drafter in the checkpoint.
+    fn draft_layers(&self) -> usize {
+        (0..)
+            .take_while(|l| {
+                let key = format!("model.dfly_layers.{l}.input_layernorm.weight");
+                self.store.has(&key)
+            })
+            .count()
     }
 }
 
@@ -501,6 +598,20 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
             whole = src.replicated(l)?;
         }
     }
+    let draft = src.draft_layers();
+    if draft > 0 {
+        for e in src.draft_replicated(draft)? {
+            emit_rep_bytes(
+                &mut writers,
+                &e.name,
+                &e.bytes,
+                e.dtype,
+                e.layout,
+                e.shape,
+                false,
+            )?;
+        }
+    }
     for w in &mut writers {
         w.finish_replicated_phase()?;
     }
@@ -532,6 +643,9 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
             elapsed_s = t0.elapsed().as_secs(),
             "packed layer"
         );
+    }
+    if draft > 0 {
+        write_sharded_entries_parallel(&mut writers, &src.draft_sharded(draft)?, false)?;
     }
     write_ngram(&src, seed, model_dir, out_dir)?;
 
