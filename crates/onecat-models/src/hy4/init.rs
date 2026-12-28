@@ -67,7 +67,16 @@ impl Hy4Rank {
         )?;
         embed.alloc_scratch(sess, tokens, stream)?;
         let lm_head = lm_head(sess, &arena, model, plan, rank, max_batch, stream)?;
-        let layers = weights::layers(&arena, model, tp)?;
+        let mut layers = weights::layers(&arena, model, tp)?;
+        let experts = || layers.iter().filter_map(|l| l.experts.as_ref());
+        let bytes = experts().map(|e| e.experts.arrange_bytes()).max();
+        if let Some(bytes) = bytes.filter(|&b| b > 0) {
+            let work = sess.alloc_buffer(bytes)?;
+            for e in layers.iter_mut().filter_map(|l| l.experts.as_mut()) {
+                e.experts.arrange(&work, stream)?;
+            }
+            ops_mem::stream_sync(stream)?;
+        }
         let head_mix = weights::mix(&arena, "mix_head", cfg.streams * hidden)?;
         let final_norm = weights::tensor(&arena, "norm.weight", &[hidden])?;
 
