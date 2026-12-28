@@ -290,12 +290,12 @@ __global__ __launch_bounds__(256) void pooled_index_queries_kernel(
 
 // 5. The tokens of the best `picks` pools of all ranks and of the query's own pool, in order. Grid:
 // a block a row; `pairs` holds each rank's best ones (key of the score << 32 | pool), 0 for none.
-__global__ __launch_bounds__(256) void pooled_index_select_kernel(
+__global__ __launch_bounds__(256, 4) void pooled_index_select_kernel(
     const uint64_t* __restrict__ pairs, const int32_t* __restrict__ positions,
     int32_t* __restrict__ out_tokens, int32_t rows, int32_t shards, int32_t per_shard,
     int32_t picks, int32_t pool, int32_t topk) {
   __shared__ int32_t s_ids[kMostPicks];
-  __shared__ uint32_t s_warp[8], s_total;
+  __shared__ uint32_t s_bins[256], s_warp[8], s_total;
   const int32_t row = static_cast<int32_t>(blockIdx.x), tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5, lane = tid & 31;
   const int32_t pos = __ldg(positions + row), n = shards * per_shard;
@@ -305,41 +305,57 @@ __global__ __launch_bounds__(256) void pooled_index_select_kernel(
     return __ldg(reinterpret_cast<const uint2*>(pairs) +
                  (static_cast<int64_t>(s) * rows + row) * per_shard + (i - s * per_shard));
   };
-  const auto block_count = [&](uint32_t mine) {
-    uint32_t w = mine;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) w += __shfl_xor_sync(0xFFFFFFFFu, w, off);
-    if (lane == 0) s_warp[warp] = w;
+  // The bin in which the count from the top reaches `want`, 0 if it never does; `*above`: in the bins
+  // over it.
+  const auto bin_of = [&](uint32_t want, uint32_t* above) {
+    uint32_t mine = s_bins[255 - tid];  // From the top down.
+    const uint32_t before = onecat::sm70::mla_topk_detail::idx_cta_scan_u32<256>(
+        mine, warp, lane, s_warp, &s_total);
+    const bool here = before < want && before + mine >= want;
+    if (here) s_ids[0] = 255 - tid, s_ids[1] = static_cast<int32_t>(before);
     __syncthreads();
-    w = lane < 8 ? s_warp[lane] : 0u;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) w += __shfl_xor_sync(0xFFFFFFFFu, w, off);
-    __syncthreads();
-    return w;
+    const bool found = s_total >= want;
+    *above = found ? static_cast<uint32_t>(s_ids[1]) : s_total;
+    return found ? static_cast<uint32_t>(s_ids[0]) : 0u;
   };
 
-  // The largest key that at least `picks` pairs reach, bit by bit; 1 if there are fewer.
-  uint32_t cut = 0;
-  for (int bit = 15; bit >= 0; --bit) {
-    const uint32_t tried = cut | (1u << bit);
-    uint32_t mine = 0;
-    for (int32_t i = tid; i < n; i += 256) mine += pair(i).y >= tried ? 1u : 0u;
-    if (block_count(mine) >= static_cast<uint32_t>(picks)) cut = tried;
+  // The key that the last pick has, a byte at a time.
+  uint32_t cut = 0, over = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    s_bins[tid] = 0u;
+    __syncthreads();
+    for (int32_t i = tid; i < n; i += 256) {
+      const uint32_t key = pair(i).y;
+      if (key == 0u) continue;
+      if (pass == 0) atomicAdd(&s_bins[key >> 8], 1u);
+      else if ((key >> 8) == cut) atomicAdd(&s_bins[key & 255u], 1u);
+    }
+    __syncthreads();
+    uint32_t above = 0;
+    const uint32_t bin = bin_of(static_cast<uint32_t>(picks) - over, &above);
+    over += above;
+    cut = pass == 0 ? bin : (cut << 8) | bin;
+    __syncthreads();
   }
   cut = max(cut, 1u);
-  // Those above the cut, then those at it in the order of their place.
+  // Those above the cut, then those at it until there are enough. Their order is made afterwards.
   uint32_t written = 0;
   for (int pass = 0; pass < 2; ++pass) {
-    for (int32_t base = 0; base < n && written < static_cast<uint32_t>(picks); base += 256) {
-      const int32_t i = base + tid;
-      const uint2 p = i < n ? pair(i) : make_uint2(0u, 0u);
-      const bool take = pass == 0 ? p.y > cut : p.y == cut;
-      const uint32_t at = written + onecat::sm70::mla_topk_detail::idx_cta_scan_u32<256>(
-                                        take ? 1u : 0u, warp, lane, s_warp, &s_total);
-      if (take && at < static_cast<uint32_t>(picks)) s_ids[at] = static_cast<int32_t>(p.x);
-      written += s_total;
-      __syncthreads();
+    uint32_t mine = 0;
+    for (int32_t i = tid; i < n; i += 256) {
+      const uint32_t key = pair(i).y;
+      mine += (pass == 0 ? key > cut : key == cut) ? 1u : 0u;
     }
+    uint32_t at = written + onecat::sm70::mla_topk_detail::idx_cta_scan_u32<256>(
+                                mine, warp, lane, s_warp, &s_total);
+    for (int32_t i = tid; i < n && mine > 0; i += 256) {
+      const uint2 p = pair(i);
+      if (!(pass == 0 ? p.y > cut : p.y == cut)) continue;
+      if (at < static_cast<uint32_t>(picks)) s_ids[at] = static_cast<int32_t>(p.x);
+      ++at;
+    }
+    written += s_total;
+    __syncthreads();
   }
   const int32_t found = min(static_cast<int32_t>(written), picks);
   const int32_t own = pos < 0 ? 0 : pos / pool;
