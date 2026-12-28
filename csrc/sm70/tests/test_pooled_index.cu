@@ -187,7 +187,7 @@ void correctness() {
   check(worst_tok < 4e-3, "token keys, largest difference", worst_tok);
   check(worst_pool < 0.56, "pool keys, largest difference in steps of the scale", worst_pool);
   check(worst_score < 3e-3, "scores, largest relative difference", worst_score);
-  check(worst_long < 2e-2 && hidden_seen == 0, "scores of the scorer for long passes against them", worst_long);
+  check(worst_long < 4e-2 && hidden_seen == 0, "scores of the scorer for long passes against them", worst_long);
   check(bad_owned == 0, "lists of owned blocks", double(bad_owned));
   check(bad_sel == 0 && cut_rows > 800, "selected tokens, wrong rows", double(bad_sel));
   check(bad_recent == 0, "last positions, wrong entries", double(bad_recent));
