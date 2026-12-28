@@ -236,6 +236,12 @@ impl RawSafetensorsStore {
         self.entries.get(key).map(|e| &e.meta)
     }
 
+    /// The file that holds a tensor, and where in it the tensor starts.
+    pub(crate) fn location(&self, key: &str) -> Option<(PathBuf, u64)> {
+        let e = self.entries.get(key)?;
+        Some((self.shard_paths[e.shard_idx].clone(), e.file_offset))
+    }
+
     pub(crate) fn keys(&self) -> &[String] {
         &self.keys
     }

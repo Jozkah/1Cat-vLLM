@@ -16,6 +16,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
+use crate::pack_hy4::{Hy4PackOptions, pack_hy4};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -351,6 +352,14 @@ pub(super) fn dispatch_specialized_family(
             ..GlmLoopPackOptions::default()
         };
         return Ok(Some(pack_glm_loop_stage(cfg_dir, out_dir, &glm_opts)?));
+    }
+    if arch.contains("hyv4flash") || mt.contains("hy_v4_flash") {
+        let hy4_opts = Hy4PackOptions {
+            tp_size: opts.tp_size,
+            dedup_replicated: opts.dedup_replicated,
+            skip_verify: false,
+        };
+        return Ok(Some(pack_hy4(cfg_dir, out_dir, &hy4_opts)?));
     }
     if arch.contains("deepseek") || mt.contains("deepseek") {
         let v41_opts = Dsv41PackOptions {

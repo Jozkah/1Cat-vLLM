@@ -6,6 +6,7 @@ pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
 pub mod glm_loop;
+mod hy4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
@@ -34,6 +35,7 @@ pub use blocks::{
 pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
+pub use hy4::Hy4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
@@ -729,6 +731,10 @@ pub fn build_model_runner(
         }
         ModelFamily::GlmLoop => {
             let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::HyV4Flash => {
+            let runner = Hy4Rank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
         ModelFamily::Gemma4 => {

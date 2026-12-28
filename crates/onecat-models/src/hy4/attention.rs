@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+//! The attention block. Every rank has a quarter of the heads and of the cached blocks: the ranks
+//! exchange queries, each reads its own blocks for all heads, and they send the partial sums back.
+
+use anyhow::Result;
+use onecat_ops::comm as ops_comm;
+use onecat_ops::linear as ops_linear;
+use onecat_ops::mla as ops_mla;
+use onecat_ops::norm_hc as ops_norm;
+use onecat_ops::{
+    Comm, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedDesc, OnecatMlaDcpCombineDesc,
+    OnecatMlaDcpLatent576AttnDesc, OnecatMlaLatent576PrepDesc, OnecatRmsNormDesc, OnecatStream,
+    Session,
+};
+
+use crate::GraphCaptureDims;
+use crate::blocks::require_comm;
+
+use super::weights::{Attention, Layer};
+use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE, at, at_mut};
+
+impl Hy4Rank {
+    pub(super) fn run_attention(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        (layer, cache): (&Layer, &Cache),
+        dims: GraphCaptureDims,
+        lists_done: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (s, rows, w) = (&self.s, dims.num_tokens, &layer.attn);
+        let work = (s.work.as_mut_ptr(), s.work.len());
+        self.read_streams(
+            &layer.attn_mix,
+            layer.attn_norm,
+            at(&s.streams, 0),
+            at_mut(&s.normed, 0),
+            rows,
+            stream,
+        )?;
+        let x = s.normed.as_ptr();
+        w.q_a.forward(
+            sess,
+            x,
+            s.q_latent.as_mut_ptr(),
+            rows,
+            work.0,
+            work.1,
+            stream,
+        )?;
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: s.q_latent.as_ptr(),
+                weight: w.q_norm.as_ptr(),
+                output: s.q_latent.as_mut_ptr(),
+                num_tokens: rows,
+                hidden_size: self.shape.q_rank,
+                eps: self.shape.eps,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        let q = s.q_latent.as_ptr();
+        w.q_b
+            .forward(sess, q, s.heads.as_mut_ptr(), rows, work.0, work.1, stream)?;
+        w.kv_a
+            .forward(sess, x, s.kv.as_mut_ptr(), rows, work.0, work.1, stream)?;
+        w.gate
+            .forward(sess, x, s.gate.as_mut_ptr(), rows, work.0, work.1, stream)?;
+        self.keep_rows(w, cache, dims, stream)?;
+        self.by_head(
+            sess,
+            (at(&s.heads, 0), NOPE + ROPE, NOPE),
+            w.w_uk,
+            (at_mut(&s.queries, 0), ROW, LATENT),
+            (w.heads, rows),
+            stream,
+        )?;
+
+        let (list, topk) = match (&w.index, &cache.index) {
+            (Some(index), Some(keys)) => {
+                self.run_index(sess, comm, index, keys, dims, lists_done, stream)?;
+                (at(&s.found, 0), TOPK)
+            }
+            _ => (at(&s.recent, 0), self.cfg.window as i32),
+        };
+        self.attend(sess, comm, w, cache, (list, topk), dims, stream)?;
+
+        self.by_head(
+            sess,
+            (at(&s.latents, 0), LATENT, LATENT),
+            w.w_uv,
+            (at_mut(&s.heads, 0), VALUE, VALUE),
+            (w.heads, rows),
+            stream,
+        )?;
+        let values = i64::from(rows) * i64::from(w.heads * VALUE);
+        ops_norm::sigmoid_mul_fp16(
+            at(&s.heads, 0),
+            at(&s.gate, 0),
+            at_mut(&s.heads, 0),
+            values,
+            stream,
+        )?;
+        w.out.forward(
+            sess,
+            s.heads.as_ptr(),
+            s.out.as_mut_ptr(),
+            rows,
+            work.0,
+            work.1,
+            stream,
+        )?;
+        self.write_streams(comm, w.out_norm, rows, stream)
+    }
+
+    /// Rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.
+    fn keep_rows(
+        &self,
+        w: &Attention,
+        cache: &Cache,
+        dims: GraphCaptureDims,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
+        let rope = if w.index.is_some() {
+            &self.sparse_rope
+        } else {
+            &self.window_rope
+        };
+        ops_mla::attn_mla_latent576_prep_fp16(
+            &OnecatMlaLatent576PrepDesc {
+                q_rope_in_fp16: s.heads.as_ptr(),
+                q_rope_out_fp16: s.queries.as_mut_ptr(),
+                kv_a_raw_fp16: s.kv.as_ptr(),
+                kv_norm_w_fp16: w.kv_norm.as_ptr(),
+                c_kv_cache_i8: cache.latent.as_mut_ptr(),
+                c_kv_scales_fp32: at_mut(&cache.scales, 0).as_typed_mut_ptr::<f32>(),
+                k_rope_cache_fp16: cache.rope.as_mut_ptr(),
+                cos_sin_cache: at(rope, 0).as_typed_ptr::<f32>(),
+                block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
+                token_to_seq: at(&io.d_token_to_seq, 0).as_typed_ptr::<i32>(),
+                positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
+                num_tokens: dims.num_tokens,
+                num_q_heads: w.heads,
+                q_in_stride: NOPE + ROPE,
+                q_in_offset: NOPE,
+                q_out_stride: ROW,
+                q_out_offset: LATENT,
+                max_position: shape.max_position,
+                max_blocks_per_seq: dims.max_blocks_per_seq,
+                block_size: shape.block,
+                dcp_size: shape.dcp as i32,
+                dcp_rank: shape.dcp_rank as i32,
+                virtual_dummy_block: shape.dummy_block,
+                phys_dummy_block: shape.phys_dummy_block,
+                write_paged: 1,
+                norm_eps: shape.eps,
+                ..Default::default()
+            },
+            stream,
+        )
+    }
+
+    /// Multiplies each head's numbers by a matrix of its own. `from` and `to`: where, the numbers from one
+    /// head to the next, and how many of them the matrix takes or gives.
+    fn by_head(
+        &self,
+        sess: &Session,
+        from: (DevicePtr, i32, i32),
+        weight: DevicePtr,
+        to: (onecat_ops::DeviceMutPtr, i32, i32),
+        (heads, rows): (i32, i32),
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_linear::gemm_fp16_strided_batched(
+            sess,
+            &OnecatGemmFp16StridedBatchedDesc {
+                a: from.0.as_ptr(),
+                b: weight.as_ptr(),
+                c: to.0.as_mut_ptr(),
+                stride_a: i64::from(from.1),
+                stride_b: i64::from(from.2) * i64::from(to.2),
+                stride_c: i64::from(to.1),
+                m: rows,
+                n: to.2,
+                k: from.2,
+                lda: heads * from.1,
+                ldb: from.2,
+                ldc: heads * to.1,
+                batch_count: heads,
+                alpha: 1.0,
+                beta: 0.0,
+            },
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        w: &Attention,
+        cache: &Cache,
+        (list, topk): (DevicePtr, i32),
+        dims: GraphCaptureDims,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
+        let (total, heads, ranks) = (dims.num_tokens as usize, w.heads as usize, shape.dcp);
+        let query = heads * ROW as usize;
+        let value = heads * LATENT as usize;
+        for first in (0..total).step_by(EXCHANGE_ROWS) {
+            let rows = EXCHANGE_ROWS.min(total - first);
+            let mine = at(&s.queries, first * query * 2);
+            let queries = if ranks > 1 {
+                ops_comm::all_gather(
+                    require_comm(comm, "Hy4 queries")?,
+                    mine,
+                    at_mut(&s.gathered, 0),
+                    rows * query,
+                    OnecatDtype::ONECAT_DTYPE_FP16,
+                    stream,
+                )?;
+                at(&s.gathered, 0)
+            } else {
+                mine
+            };
+            let sums = (rows * value * 2).next_multiple_of(256);
+            let part = sums + (rows * heads * 4).next_multiple_of(256);
+            ops_mla::attn_mla_dcp_latent576(
+                sess,
+                &OnecatMlaDcpLatent576AttnDesc {
+                    q_fp16: queries.as_ptr(),
+                    c_kv_cache_i8: at(&cache.latent, 0).as_typed_ptr::<i8>().cast(),
+                    c_kv_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
+                    k_rope_cache_fp16: cache.rope.as_ptr(),
+                    block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
+                    token_to_seq: at(&io.d_token_to_seq, first * 4).as_typed_ptr::<i32>(),
+                    query_start_loc: at(&io.d_query_start_loc, 0).as_typed_ptr::<i32>(),
+                    positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
+                    topk_indices: list
+                        .byte_add(first * topk as usize * 4)
+                        .as_typed_ptr::<i32>(),
+                    out_local_fp16: s.partial.as_mut_ptr(),
+                    lse_local_fp32: at_mut(&s.partial, sums).as_typed_mut_ptr::<f32>(),
+                    workspace: s.work.as_mut_ptr(),
+                    workspace_bytes: s.work.len(),
+                    peer_stride_bytes: part as i64,
+                    num_tokens: rows as i32,
+                    token_offset: first as i32,
+                    local_q_heads: w.heads,
+                    max_blocks_per_seq: dims.max_blocks_per_seq,
+                    block_size: shape.block,
+                    topk,
+                    dcp_size: ranks as i32,
+                    dcp_rank: shape.dcp_rank as i32,
+                    virtual_dummy_block: shape.dummy_block,
+                    phys_dummy_block: shape.phys_dummy_block,
+                    softmax_scale: 1.0 / ((NOPE + ROPE) as f32).sqrt(),
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            let parts = if ranks > 1 {
+                ops_comm::all_to_all(
+                    require_comm(comm, "Hy4 partial sums")?,
+                    at(&s.partial, 0),
+                    at_mut(&s.received, 0),
+                    part / 2,
+                    OnecatDtype::ONECAT_DTYPE_FP16,
+                    stream,
+                )?;
+                &s.received
+            } else {
+                &s.partial
+            };
+            ops_mla::attn_mla_dcp_combine_invrope(
+                &OnecatMlaDcpCombineDesc {
+                    out_partials_fp16: parts.as_ptr(),
+                    lse_partials_fp32: at(parts, sums).as_typed_ptr::<f32>(),
+                    attn_sink_fp32: w.sink.as_typed_ptr::<f32>(),
+                    out_fp16: at_mut(&s.latents, first * value * 2).as_mut_ptr(),
+                    peer_stride_bytes: part as i64,
+                    num_tokens: rows as i32,
+                    num_q_heads: w.heads,
+                    head_dim: LATENT,
+                    num_shards: ranks as i32,
+                    max_position: shape.max_position,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+}

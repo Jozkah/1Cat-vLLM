@@ -31,6 +31,7 @@ pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_glm_loop;
 mod pack_glm_loop_layers;
+pub mod pack_hy4;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
 mod pack_mistral5_layers;
