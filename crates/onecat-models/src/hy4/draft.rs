@@ -59,8 +59,9 @@ pub(super) struct Drafter {
     norm: DevicePtr,
     pair_token_norm: DevicePtr,
     pair_hidden_norm: DevicePtr,
-    gate: LinearWeight,
-    up: LinearWeight,
+    /// Gate and what it gates, from a position's hidden state and from the token picked before it.
+    from_hidden: LinearWeight,
+    from_token: LinearWeight,
     /// The whole matrix; this rank reads its part of the columns.
     down: DevicePtr,
     out: DevicePtr,
@@ -81,6 +82,8 @@ pub(super) struct Drafter {
     x: DeviceBuffer,
     pair: DeviceBuffer,
     before: DeviceBuffer,
+    /// By row of the block: the correction's part that the hidden state decides.
+    known: DeviceBuffer,
     delta: DeviceBuffer,
     zeros: DeviceBuffer,
 }
@@ -141,8 +144,8 @@ impl Drafter {
             norm: norm("norm")?,
             pair_token_norm: norm("correct.token_norm")?,
             pair_hidden_norm: norm("correct.hidden_norm")?,
-            gate: linear(arena, "draft.correct.gate", inner, 2 * hidden)?,
-            up: linear(arena, "draft.correct.up", inner, 2 * hidden)?,
+            from_hidden: linear(arena, "draft.correct.hidden", 2 * inner, hidden)?,
+            from_token: linear(arena, "draft.correct.token", 2 * inner, hidden)?,
             down: tensor(arena, "draft.correct.down.weight", &[rank, hidden])?,
             out: tensor(arena, "draft.correct.out.weight", &[vocab, rank])?,
             scale: ops_mem::read_device_vec(scales, MOST_STEPS, stream)?,
@@ -159,6 +162,7 @@ impl Drafter {
             x: half(rows, hidden)?,
             pair: half(seqs, 2 * hidden)?,
             before: half(seqs, hidden)?,
+            known: half(rows, 2 * inner)?,
             delta: half(seqs, rank)?,
             zeros: sess.alloc_zeroed(vocab * 4, stream)?,
             layers,
@@ -382,54 +386,64 @@ impl Hy4Rank {
         let to = (at_mut(&s.work, 0), s.work.len());
         self.lm_head
             .project_logits_only(sess, at(last, 0), rows, to.0, to.1, 32, 4096, stream)?;
-        self.pick(comm, d, dims, stream)
+        self.pick(ranks, d, dims, stream)
+    }
+
+    /// `x` times one of the correction's matrices.
+    fn half_correction(
+        &self,
+        sess: &Session,
+        x: DevicePtr,
+        weight: &LinearWeight,
+        out: DeviceMutPtr,
+        rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let both = [(out, weight.out_features())];
+        if short::fits(rows) && short::stacked(x, &[weight], &both, 0, rows, stream)? {
+            return Ok(());
+        }
+        let work = (self.s.work.as_mut_ptr(), self.s.work.len());
+        let (x, out) = (x.as_ptr(), out.as_mut_ptr());
+        weight.forward(sess, x, out, rows, work.0, work.1, stream)
     }
 
     /// Goes through the block's positions: corrects the logits by the token before, and takes the best.
     fn pick(
         &self,
-        comm: Option<&Comm>,
+        ranks: (&Session, Option<&Comm>),
         d: &Drafter,
         dims: GraphCaptureDims,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (s, shape, head) = (&self.s, &self.shape, &self.lm_head);
-        let (n, width, hidden) = (dims.num_seqs, dims.max_q_len, shape.hidden);
+        let ((sess, comm), s, shape, head) = (ranks, &self.s, &self.shape, &self.lm_head);
+        let (n, width, rows) = (dims.num_seqs, dims.max_q_len, dims.num_tokens);
         let (seqs, vocab) = (n as usize, head.vocab_local as usize);
-        let inner = d.gate.out_features();
+        let inner = d.from_token.out_features() / 2;
         let work = (s.work.as_mut_ptr(), s.work.len());
+        let normed = at_mut(&s.normed, 0);
+        let hidden = at(&head.d_last_hidden, 0);
+        self.norm_rows(hidden, d.pair_hidden_norm, normed, rows, stream)?;
+        let known = at_mut(&d.known, 0);
+        self.half_correction(sess, at(&s.normed, 0), &d.from_hidden, known, rows, stream)?;
         for j in 0..width as usize - 1 {
             let last = at(&d.ids, j * seqs * 4);
-            self.embed
-                .lookup(comm, last, at_mut(&d.before, 0), n, stream)?;
-            ops_spec::dfly_pair_fp16(
-                &OnecatDflyPairDesc {
-                    a_fp16: at(&head.d_last_hidden, j * hidden as usize * 2).as_ptr(),
-                    a_norm_fp16: d.pair_hidden_norm.as_ptr(),
-                    b_fp16: d.before.as_ptr(),
-                    b_norm_fp16: d.pair_token_norm.as_ptr(),
-                    out_fp16: d.pair.as_mut_ptr(),
-                    num_seqs: n,
-                    a_row_stride: width,
-                    hidden_size: hidden,
-                    eps: shape.eps,
-                },
-                stream,
-            )?;
-            let pair = at(&d.pair, 0);
-            let both = [(at_mut(&s.gate_up, 0), 2 * inner)];
-            if !short::fits(n) || !short::stacked(pair, &[&d.gate, &d.up], &both, 0, n, stream)? {
-                bail!("the drafter's correction needs its two matrices one after the other");
-            }
+            let before = at_mut(&d.before, 0);
+            self.embed.lookup(comm, last, before, n, stream)?;
+            self.norm_rows(at(&d.before, 0), d.pair_token_norm, normed, n, stream)?;
+            let gate_up = at_mut(&s.gate_up, 0);
+            self.half_correction(sess, at(&s.normed, 0), &d.from_token, gate_up, n, stream)?;
             ops_spec::dfly_delta_fp16(
                 &OnecatDflyDeltaDesc {
                     gate_up_fp16: s.gate_up.as_ptr(),
+                    plus_fp16: at(&d.known, j * 2 * inner as usize * 2).as_ptr(),
                     down_fp16: d.down.byte_add(head.rank * inner as usize * 2).as_ptr(),
                     out_fp16: d.delta.as_mut_ptr(),
                     num_seqs: n,
                     inner_size: inner,
                     rank_dim: RANK,
-                    down_stride: hidden,
+                    down_stride: shape.hidden,
+                    plus_stride: width,
                     scale: d.scale.get(j).copied().unwrap_or(0.0),
                 },
                 stream,

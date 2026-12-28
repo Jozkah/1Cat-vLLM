@@ -470,12 +470,14 @@ OnecatStatus onecat_dfly_pair_fp16(const OnecatDflyPairDesc* desc, OnecatStream 
 
 typedef struct OnecatDflyDeltaDesc {
   const void* gate_up_fp16;  // [num_seqs, 2, inner_size]: the gate, then what it gates
+  const void* plus_fp16;  // The same from the other half of the input, added; NULL: nothing
   const void* down_fp16;  // [rank_dim, down_stride], of which a row's first inner_size count
   void* out_fp16;  // [num_seqs, rank_dim]
   int32_t num_seqs;
   int32_t inner_size;
   int32_t rank_dim;
   int32_t down_stride;
+  int32_t plus_stride;  // pairs of rows of plus_fp16 from one sequence to the next
   float scale;
 } OnecatDflyDeltaDesc;
 

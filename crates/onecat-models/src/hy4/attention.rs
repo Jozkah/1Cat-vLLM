@@ -14,8 +14,8 @@ use onecat_ops::{
     OnecatRmsNormDesc, OnecatStream, Session,
 };
 
-use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
+use crate::{GraphCaptureDims, LinearWeight};
 
 use super::ffn::Flow;
 use super::short;
@@ -76,15 +76,22 @@ impl Hy4Rank {
             index_keys.1 = index.key.out_features();
             index_weights.1 = index.head_weights.out_features();
         }
-        ways.push(&w.gate);
         let outs = [
             (at_mut(&s.q_latent, 0), self.shape.q_rank),
             (at_mut(&s.kv, 0), ROW),
             index_keys,
             index_weights,
-            (at_mut(&s.gate, 0), w.heads * VALUE),
         ];
-        let outs: Vec<_> = outs.into_iter().filter(|(_, n)| *n > 0).collect();
+        let mut outs: Vec<_> = outs.into_iter().filter(|(_, n)| *n > 0).collect();
+        // A gate in four bits has a kernel of its own.
+        let gate = (at_mut(&s.gate, 0), w.heads * VALUE);
+        if matches!(w.gate, LinearWeight::Fp16 { .. }) {
+            ways.push(&w.gate);
+            outs.push(gate);
+        } else {
+            let (x, out) = (x.as_ptr(), gate.0.as_mut_ptr());
+            w.gate.forward(sess, x, out, rows, work.0, work.1, stream)?;
+        }
         if !(short && short::stacked(x, &ways, &outs, 0, rows, stream)?) {
             for (way, (out, _)) in ways.iter().zip(&outs) {
                 let out = out.as_mut_ptr();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Hy4.1-flash (`HYV4FlashForCausalLM`) into a `.1cw` file for each rank: attention, shared experts and
-//! hyper-connections in FP16, routed experts in NVFP4. The n-gram tables (127 GB) stay in the checkpoint:
+//! hyper-connections in FP16, routed experts in NVFP4 (and, if asked for, the attention's largest matrices). The n-gram tables (127 GB) stay in the checkpoint:
 //! `ngram.json` says where their rows are.
 
 use std::fs;
@@ -18,11 +18,13 @@ use crate::pack_dsv41_layers::{
     PreparedRepEntry, PreparedShardedEntry, emit_rep_bytes, finalize_and_verify,
     prepare_rep_fp16_entry, prepare_rep_fp32_entry, write_sharded_entries_parallel,
 };
+use crate::pack_qwen4::pack_qwen4_linear::{ShardedTensor, write_sharded_tensor};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
 use crate::pack_qwen4_aux::{
     append_col_split_tp, packer_threads, parallel_bytes_to_fp16, row_slice_bytes,
     write_ranks_parallel,
 };
+use crate::quantize_nvfp4::{quantize_nvfp4, shared_scale};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_f32_raw, copy_support_files_with_compat,
@@ -33,7 +35,13 @@ pub struct Hy4PackOptions {
     pub tp_size: usize,
     pub dedup_replicated: bool,
     pub skip_verify: bool,
+    /// Attention gates and outputs, the largest matrices beside the experts, in NVFP4 too. The checkpoint
+    /// keeps them in BF16, so this gives up precision for speed.
+    pub nvfp4_attention: bool,
 }
+
+/// What `nvfp4_attention` converts.
+const IN_NVFP4: [&str; 2] = [".self_attn.out_gate.weight", ".self_attn.o_proj.weight"];
 
 /// Rows and columns that the mixing kernels read: weights of the streams going into a block, weights of
 /// its output, and a mix of the streams with each other, which this family does not have.
@@ -411,15 +419,27 @@ impl Source<'_> {
     fn draft_sharded(&self, layers: usize) -> Result<Vec<PreparedShardedEntry>> {
         let src = "model.dfly_layers";
         let mut out = Vec::new();
-        for (from, to) in [
-            ("gate_proj", "gate"),
-            ("up_proj", "up"),
-            ("out_proj", "out"),
-        ] {
-            out.push(self.by_rows(
-                &format!("{src}.logit_correction.{from}.weight"),
-                format!("draft.correct.{to}.weight"),
-            )?);
+        let correct = |n: &str| format!("{src}.logit_correction.{n}.weight");
+        out.push(self.by_rows(&correct("out_proj"), "draft.correct.out.weight".into())?);
+        // The correction reads a position's hidden state beside the token picked before it. The first is
+        // known for all positions at once, so each side has a matrix of its own: the gate's rows, then
+        // those of what it gates.
+        let gate = self.by_rows(&correct("gate_proj"), String::new())?;
+        let up = self.by_rows(&correct("up_proj"), String::new())?;
+        let (rows, width) = (gate.shape[0] as usize, gate.shape[1] as usize / 2);
+        for (side, name) in ["hidden", "token"].into_iter().enumerate() {
+            let half = |whole: &[u8]| -> Vec<u8> {
+                let row = whole.chunks_exact(4 * width);
+                row.flat_map(|r| &r[side * 2 * width..][..2 * width])
+                    .copied()
+                    .collect()
+            };
+            let both = gate.per_rank.iter().zip(&up.per_rank);
+            out.push(sharded(
+                format!("draft.correct.{name}.weight"),
+                vec![2 * rows, width],
+                both.map(|(g, u)| [half(g), half(u)].concat()).collect(),
+            ));
         }
         for l in 0..layers {
             let (from, to) = (format!("{src}.{l}"), format!("draft.layers.{l}"));
@@ -477,6 +497,30 @@ fn rep_fp32(name: String, shape: Vec<usize>, v: &[f32]) -> PreparedRepEntry {
         layout: "row_major",
         shape: dims(shape),
     }
+}
+
+/// Codes and scales in place of a matrix in FP16.
+fn in_nvfp4(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
+    let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
+    let global_scale = shared_scale(&e.per_rank)?;
+    let parts = e
+        .per_rank
+        .iter()
+        .map(|p| quantize_nvfp4(p, rows, cols, global_scale))
+        .collect::<Result<Vec<_>>>()?;
+    let (codes, scales) = parts.into_iter().map(|q| (q.codes, q.scales)).unzip();
+    let tensor = |end: &str, dtype, width: usize, per_rank| ShardedTensor {
+        canon: format!("{}{end}", e.name),
+        dtype,
+        layout: "nvfp4_raw",
+        global_scale,
+        shape: vec![rows as i64, width as i64],
+        per_rank,
+    };
+    Ok([
+        tensor("_packed", "nvfp4_e2m1", cols / 2, codes),
+        tensor("_scale", "fp8_e4m3", cols / 16, scales),
+    ])
 }
 
 /// Writes `ngram.json`: for every layer with a table where its rows start and what it hashes with, and
@@ -627,7 +671,15 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
     ];
     write_sharded_entries_parallel(&mut writers, &ends, false)?;
     for l in 0..cfg.num_hidden_layers {
-        write_sharded_entries_parallel(&mut writers, &src.sharded(l)?, false)?;
+        let (small, whole): (Vec<_>, Vec<_>) = src.sharded(l)?.into_iter().partition(|e| {
+            opts.nvfp4_attention && IN_NVFP4.iter().any(|name| e.name.ends_with(name))
+        });
+        write_sharded_entries_parallel(&mut writers, &whole, false)?;
+        for e in small {
+            for t in in_nvfp4(e)? {
+                write_sharded_tensor(&mut writers, &t)?;
+            }
+        }
         if l >= cfg.hy4.dense_layers {
             let experts = prepare_moe_or_dense_mlp(
                 &store,

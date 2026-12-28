@@ -9725,12 +9725,14 @@ impl Default for OnecatDflyPairDesc {
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatDflyDeltaDesc {
     pub gate_up_fp16: *const c_void,
+    pub plus_fp16: *const c_void,
     pub down_fp16: *const c_void,
     pub out_fp16: *mut c_void,
     pub num_seqs: i32,
     pub inner_size: i32,
     pub rank_dim: i32,
     pub down_stride: i32,
+    pub plus_stride: i32,
     pub scale: f32,
 }
 
@@ -9738,12 +9740,14 @@ impl Default for OnecatDflyDeltaDesc {
     fn default() -> Self {
         Self {
             gate_up_fp16: std::ptr::null(),
+            plus_fp16: std::ptr::null(),
             down_fp16: std::ptr::null(),
             out_fp16: std::ptr::null_mut(),
             num_seqs: 0,
             inner_size: 0,
             rank_dim: 0,
             down_stride: 0,
+            plus_stride: 0,
             scale: 0.0,
         }
     }

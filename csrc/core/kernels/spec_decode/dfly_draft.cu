@@ -60,27 +60,42 @@ __global__ __launch_bounds__(256, 4) void dfly_pair_kernel(OnecatDflyPairDesc d)
   }
 }
 
-// silu(gate) * up, times `down`. One block a sequence: 256 / rank threads share a row of `down`.
-__global__ __launch_bounds__(256, 2) void dfly_delta_kernel(OnecatDflyDeltaDesc d) {
-  __shared__ float s_inner[kMostInner], s_part[256];
-  const int32_t tid = static_cast<int32_t>(threadIdx.x), seq = static_cast<int32_t>(blockIdx.x);
+// silu(gate) * up, times `down`. Grid: [groups of 8 rows of `down`, sequence]: a warp multiplies one row,
+// whose columns it reads side by side.
+constexpr int32_t kRowsPerBlock = 8;
+__global__ __launch_bounds__(kRowsPerBlock * 32, 4) void dfly_delta_kernel(OnecatDflyDeltaDesc d) {
+  __shared__ __align__(8) float s_inner[kMostInner];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x), lane = tid & 31;
+  const int32_t seq = static_cast<int32_t>(blockIdx.y);
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * kRowsPerBlock + (tid >> 5);
   const __half* gate = static_cast<const __half*>(d.gate_up_fp16) + 2LL * seq * d.inner_size;
   const __half* up = gate + d.inner_size;
-  for (int32_t i = tid; i < d.inner_size; i += 256) {
-    const float g = __half2float(gate[i]);
-    s_inner[i] = g / (1.0f + expf(-g)) * __half2float(up[i]);
+  const __half* gate2 = nullptr;
+  const __half* up2 = nullptr;
+  if (d.plus_fp16 != nullptr) {
+    gate2 = static_cast<const __half*>(d.plus_fp16) + 2LL * seq * d.plus_stride * d.inner_size;
+    up2 = gate2 + d.inner_size;
+  }
+  for (int32_t i = tid; i < d.inner_size; i += kRowsPerBlock * 32) {
+    float g = __half2float(gate[i]), u = __half2float(up[i]);
+    if (gate2 != nullptr) {
+      g += __half2float(gate2[i]);
+      u += __half2float(up2[i]);
+    }
+    s_inner[i] = g / (1.0f + expf(-g)) * u;
   }
   __syncthreads();
-  const int32_t parts = 256 / d.rank_dim, row = tid / parts, part = tid - row * parts;
+  if (row >= d.rank_dim) return;
+  const __half* w = static_cast<const __half*>(d.down_fp16) + static_cast<int64_t>(row) * d.down_stride;
   float sum = 0.0f;
-  if (row < d.rank_dim) {
-    const __half* w = static_cast<const __half*>(d.down_fp16) + static_cast<int64_t>(row) * d.down_stride;
-    for (int32_t i = part; i < d.inner_size; i += parts) sum = fmaf(__half2float(w[i]), s_inner[i], sum);
+  for (int32_t i = 2 * lane; i < d.inner_size; i += 64) {
+    const float2 two = __half22float2(*reinterpret_cast<const half2*>(w + i));
+    const float2 x = *reinterpret_cast<const float2*>(s_inner + i);
+    sum = fmaf(two.x, x.x, fmaf(two.y, x.y, sum));
   }
-  s_part[tid] = sum;
-  __syncthreads();
-  if (part == 0 && row < d.rank_dim) {
-    for (int32_t i = 1; i < parts; ++i) sum += s_part[tid + i];
+#pragma unroll
+  for (int k = 16; k > 0; k >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, k);
+  if (lane == 0) {
     static_cast<__half*>(d.out_fp16)[static_cast<int64_t>(seq) * d.rank_dim + row] =
         __float2half(sum * d.scale);
   }
@@ -128,15 +143,15 @@ OnecatStatus onecat_dfly_pair_fp16(const OnecatDflyPairDesc* desc, OnecatStream 
 OnecatStatus onecat_dfly_delta_fp16(const OnecatDflyDeltaDesc* desc, OnecatStream stream) {
   const char* what = "onecat_dfly_delta_fp16";
   if (!desc || !desc->gate_up_fp16 || !desc->down_fp16 || !desc->out_fp16 || desc->num_seqs < 0 ||
-      desc->inner_size <= 0 || desc->inner_size > kMostInner || desc->rank_dim <= 0 ||
+      desc->inner_size <= 0 || desc->inner_size > kMostInner || desc->inner_size % 2 != 0 || desc->rank_dim <= 0 ||
       desc->rank_dim > kMostRank || desc->down_stride < desc->inner_size) {
     return refuse(what);
   }
   if (desc->num_seqs == 0) return ONECAT_OK;
   onecat::detail::ScopedDevice dev(onecat::detail::unwrap_stream_device(stream));
   if (dev.err != cudaSuccess) return onecat::detail::check_cuda(dev.err, what);
-  dfly_delta_kernel<<<static_cast<unsigned int>(desc->num_seqs), 256, 0,
-                      onecat::detail::unwrap_stream(stream)>>>(*desc);
+  const dim3 grid((desc->rank_dim + kRowsPerBlock - 1) / kRowsPerBlock, desc->num_seqs);
+  dfly_delta_kernel<<<grid, kRowsPerBlock * 32, 0, onecat::detail::unwrap_stream(stream)>>>(*desc);
   return check_kernel_launch(what);
 }
 

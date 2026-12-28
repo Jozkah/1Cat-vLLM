@@ -319,6 +319,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// Hy4.1-flash: also convert the attention's gates and outputs, which the checkpoint keeps in
+        /// 16 bits, to NVFP4. Faster and 1.3 GB a GPU smaller at some loss of precision.
+        #[arg(long)]
+        nvfp4_attention: bool,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]

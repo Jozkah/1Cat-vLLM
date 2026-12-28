@@ -205,6 +205,7 @@ fn every_rank_gets_its_heads_columns_and_experts() {
         tp_size: TP,
         dedup_replicated: false,
         skip_verify: false,
+        nvfp4_attention: false,
     };
     pack_hy4(&src.0, &dst.0, &opts).unwrap();
     let files: Vec<_> = (0..TP)
@@ -275,4 +276,40 @@ fn every_rank_gets_its_heads_columns_and_experts() {
         fs::read(dst.0.join("ngram_tokens.i32")).unwrap().len(),
         30 * 4
     );
+}
+
+#[test]
+fn a_matrix_in_nvfp4_has_the_ranks_parts_and_one_shared_scale() {
+    // Two ranks' halves of a [4, 64] matrix; the second one holds the largest weight.
+    let part = |r: usize| -> Vec<u8> {
+        (0..4 * 32)
+            .flat_map(|i| {
+                crate::gguf_dequant::f32_to_f16((i + r * 100) as f32 * 0.01).to_le_bytes()
+            })
+            .collect()
+    };
+    let parts = vec![part(0), part(1)];
+    let whole = sharded("a.weight".into(), vec![4, 32], parts.clone());
+    let [codes, scales] = in_nvfp4(whole).unwrap();
+    assert_eq!(
+        (codes.canon.as_str(), &codes.shape[..]),
+        ("a.weight_packed", &[4i64, 16][..])
+    );
+    assert_eq!(
+        (scales.canon.as_str(), &scales.shape[..]),
+        ("a.weight_scale", &[4i64, 2][..])
+    );
+    assert_eq!(codes.global_scale, scales.global_scale);
+    let numbers = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(2)
+            .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    };
+    for (r, part) in parts.iter().enumerate() {
+        let (c, s) = (&codes.per_rank[r], &scales.per_rank[r]);
+        let back = crate::pack_ops::dequant_nvfp4_to_fp16(c, s, 4, 32, codes.global_scale).unwrap();
+        for (a, b) in numbers(part).iter().zip(numbers(&back)) {
+            assert!((a - b).abs() <= 0.13 * 2.28, "rank {r}: {a} became {b}");
+        }
+    }
 }

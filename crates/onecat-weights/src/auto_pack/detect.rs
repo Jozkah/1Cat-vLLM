@@ -358,6 +358,7 @@ pub(super) fn dispatch_specialized_family(
             tp_size: opts.tp_size,
             dedup_replicated: opts.dedup_replicated,
             skip_verify: false,
+            nvfp4_attention: opts.nvfp4_attention,
         };
         return Ok(Some(pack_hy4(cfg_dir, out_dir, &hy4_opts)?));
     }

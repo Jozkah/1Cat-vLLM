@@ -13889,6 +13889,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatDflyDeltaDesc",
+        Some("plus_fp16"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, plus_fp16),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
         Some("down_fp16"),
         offset_of!(ffi::OnecatDflyDeltaDesc, down_fp16),
     ),
@@ -13916,6 +13921,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDflyDeltaDesc",
         Some("down_stride"),
         offset_of!(ffi::OnecatDflyDeltaDesc, down_stride),
+    ),
+    (
+        "OnecatDflyDeltaDesc",
+        Some("plus_stride"),
+        offset_of!(ffi::OnecatDflyDeltaDesc, plus_stride),
     ),
     (
         "OnecatDflyDeltaDesc",

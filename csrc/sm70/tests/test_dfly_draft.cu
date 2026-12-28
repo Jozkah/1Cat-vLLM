@@ -4,6 +4,7 @@
 // against a reference on the host.
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
+#include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -28,9 +30,14 @@ template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(
 std::vector<half> noise(size_t n, float mean, float scale, unsigned seed) { std::mt19937 g(seed); std::normal_distribution<float> d(mean, scale); std::vector<half> v(n); for (auto& x : v) x = __float2half(d(g)); return v; }
 void judge(const char* what, int n, double off, double most) { const bool good = off < most; std::printf("%s %s, %d sequences: off by %.2e\n", good ? "ok  " : "FAIL", what, n, off); fails += !good; }
 
+template <class F> void timed(const char* what, int n, OnecatStream st, const F& f) {
+  const cudaStream_t cs = onecat::detail::unwrap_stream(st); cudaEvent_t a, b; OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); for (int i = 0; i < 5; ++i) f();
+  OK(cudaEventRecord(a, cs)); for (int i = 0; i < 200; ++i) f(); OK(cudaEventRecord(b, cs)); OK(cudaEventSynchronize(b)); float ms; OK(cudaEventElapsedTime(&ms, a, b)); std::printf("time %s, %d sequences: %.1f us\n", what, n, ms * 1e3 / 200); }
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool bench = argc > 1 && !std::strcmp(argv[1], "--bench");
   OnecatSession sess; OnecatStream st; ST(onecat_session_create(0, &sess)); ST(onecat_stream_create(sess, 0, &st)); OK(cudaSetDevice(0));
   for (int n : {1, 3, 8}) {
     const auto emb = noise(size_t(n) * W * H, 0.f, 1.f, 1), fused = noise(size_t(n) * H, 0.f, 0.5f, 3);
@@ -63,6 +70,26 @@ int main() {
         double sum = 0; for (int i = 0; i < INNER; ++i) { const double g = __half2float(gate_up[(size_t(s) * 2) * INNER + i]); sum += g / (1 + std::exp(-g)) * __half2float(gate_up[(size_t(s) * 2 + 1) * INNER + i]) * __half2float(w[size_t(r) * LD + INNER + i]); }
         off = std::max(off, std::fabs(sum * scale - __half2float(got[size_t(s) * RANK + r]))); }
       judge("correction", n, off, 3e-3);
+      // With the part that is known beforehand, from the third of W rows of every sequence.
+      const auto known = noise(size_t(n) * W * 2 * INNER, 0.f, 0.8f, 15); d.plus_fp16 = up(known) + size_t(2) * 2 * INNER; d.plus_stride = W; off = 0;
+      ST(onecat_dfly_delta_fp16(&d, st)); const auto both = down(out, size_t(n) * RANK);
+      for (int s = 0; s < n; ++s) for (int r = 0; r < RANK; ++r) {
+        double sum = 0; const auto in = [&](int side, int i) { return double(__half2float(gate_up[(size_t(s) * 2 + side) * INNER + i])) + __half2float(known[((size_t(s) * W + 2) * 2 + side) * INNER + i]); };
+        for (int i = 0; i < INNER; ++i) sum += in(0, i) / (1 + std::exp(-in(0, i))) * in(1, i) * __half2float(w[size_t(r) * LD + INNER + i]);
+        off = std::max(off, std::fabs(sum * scale - __half2float(both[size_t(s) * RANK + r]))); }
+      judge("correction of two parts", n, off, 3e-3);
+      if (bench) timed("correction", n, st, [&] { ST(onecat_dfly_delta_fp16(&d, st)); });
+    }
+    for (int rank : {RANK, 24, 256}) {
+      const int vocab = 30208, valid = 30001, first = 60416; const auto base = noise(size_t(n) * 2 * vocab, 0.f, 2.f, 11), w = noise(size_t(vocab) * rank, 0.f, 0.08f, 12), lat = noise(size_t(n) * rank, 0.f, 1.f, 13);
+      std::vector<float> bias(vocab); { std::mt19937 g(14); std::normal_distribution<float> d(0.f, 0.3f); for (auto& x : bias) x = d(g); }
+      OnecatSpecRnnMarkovDesc d{}; float* vals = up(std::vector<float>(n)); int* ids = up(std::vector<int>(n)); const size_t room = 1 << 20; char* ws = up(std::vector<char>(room));
+      d.latent_out_fp16 = up(lat); d.base_logits = up(base); d.fold_weight_fp16 = up(w); d.fold_bias_fp32 = up(bias); d.out_max_vals = vals; d.out_max_ids = ids; d.workspace = ws; d.workspace_bytes = room;
+      d.num_seqs = n; d.rank_dim = rank; d.local_vocab_size = vocab; d.vocab_offset = first; d.unpadded_vocab_size = first + valid; d.base_row_stride = 2 * vocab;
+      ST(onecat_spec_markov_vocab_argmax(&d, st)); const auto gv = down(vals, n); const auto gi = down(ids, n); double off = 0;
+      for (int s = 0; s < n; ++s) { double best = -1e30; int at = -1; for (int v = 0; v < valid; ++v) { double sum = __half2float(base[size_t(s) * 2 * vocab + v]) + bias[v]; for (int r = 0; r < rank; ++r) sum += double(__half2float(w[size_t(v) * rank + r])) * __half2float(lat[size_t(s) * rank + r]); if (sum > best) { best = sum; at = v; } } off = std::max(off, std::fabs(best - gv[s])); if (gi[s] != first + at) off = 1; }
+      judge("best corrected token", n, off, 1e-4);
+      if (bench && rank == RANK) timed("best corrected token", n, st, [&] { ST(onecat_spec_markov_vocab_argmax(&d, st)); });
     }
     {
       const int topk = 2048, places = 11; std::vector<int> picks(size_t(places) * topk), slots(n), pos(size_t(n) * W); for (size_t i = 0; i < picks.size(); ++i) picks[i] = int(i * 7 % 100003);
