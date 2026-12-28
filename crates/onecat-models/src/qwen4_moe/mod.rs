@@ -34,7 +34,7 @@ mod pack;
 mod ple;
 mod ple_batch;
 mod ple_conv;
-mod ple_lock;
+pub(crate) mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
 mod qsa;

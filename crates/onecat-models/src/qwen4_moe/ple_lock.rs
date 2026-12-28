@@ -29,7 +29,7 @@ struct SharedTable {
 }
 
 /// Maps the table, or returns the mapping another rank has: its pages are mapped, and locked, once.
-pub(super) fn open_shared_table(path: &Path) -> anyhow::Result<Arc<MmapReadOnly>> {
+pub(crate) fn open_shared_table(path: &Path) -> anyhow::Result<Arc<MmapReadOnly>> {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     tables.retain(|t| t.table.strong_count() > 0);
@@ -78,7 +78,7 @@ pub(super) fn lock_table_early(path: &Path, pinned_later: u64) {
 /// Page cache is the first thing the kernel takes back when a socket's memory runs short, for the
 /// model's own weights, a pinned KV pool or another engine, and the warm-up does not run again. A
 /// row that is gone then costs a disk read in the middle of a step, and every token looks up 16.
-pub(super) fn lock_table_when_warm(path: &Path, table: &Arc<MmapReadOnly>) {
+pub(crate) fn lock_table_when_warm(path: &Path, table: &Arc<MmapReadOnly>) {
     let (path, table) = (path.to_path_buf(), Arc::downgrade(table));
     let _ = thread::Builder::new()
         .name("onecat-ple-lock".to_string())

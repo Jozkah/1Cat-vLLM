@@ -21,6 +21,7 @@ use onecat_plan::Hy4NgramConfig;
 use serde_json::Value;
 
 use crate::StepInput;
+use crate::qwen4_moe::ple_lock::{lock_table_when_warm, open_shared_table};
 
 use super::weights::Ngram;
 use super::{Hy4Rank, NGRAM_ROWS, at, at_mut};
@@ -34,7 +35,7 @@ const FROM_DISK: Duration = Duration::from_micros(200);
 const ASK_AHEAD_STEPS: u32 = 256;
 
 struct Table {
-    file: Arc<(MmapReadOnly, File)>,
+    file: Arc<(Arc<MmapReadOnly>, File)>,
     offset: usize,
     multipliers: Vec<u64>,
     /// First row and number of rows of every head's bucket.
@@ -110,7 +111,7 @@ impl NgramHost {
             .with_context(|| format!("no ngram.json in '{}'", dir.display()))?;
         let meta: Value = serde_json::from_slice(&raw)?;
         let row_bytes = cfg.row_dim * 2;
-        let mut files: HashMap<PathBuf, Arc<(MmapReadOnly, File)>> = HashMap::new();
+        let mut files: HashMap<PathBuf, Arc<(Arc<MmapReadOnly>, File)>> = HashMap::new();
         let mut tables = Vec::new();
         for (i, buckets) in cfg.buckets.iter().enumerate() {
             let m = &meta["layers"][i];
@@ -118,7 +119,9 @@ impl NgramHost {
             let file = match files.get(&path) {
                 Some(f) => f.clone(),
                 None => {
-                    let f = Arc::new((MmapReadOnly::open_random(&path)?, File::open(&path)?));
+                    let table = open_shared_table(&path)?;
+                    lock_table_when_warm(&path, &table);
+                    let f = Arc::new((table, File::open(&path)?));
                     files.insert(path, f.clone());
                     f
                 }
@@ -248,7 +251,8 @@ impl NgramHost {
         let (row_bytes, per_order) = (self.row_bytes, self.heads_per_order);
         let threads = tokens.div_ceil(TOKENS_PER_THREAD).clamp(1, MOST_THREADS);
         let share = tokens.div_ceil(threads).max(1);
-        let (ask, started) = (self.ask_ahead > 0, Instant::now());
+        let in_ram = self.tables.iter().all(|t| t.file.0.is_locked());
+        let (ask, started) = (self.ask_ahead > 0 && !in_ram, Instant::now());
         if ask {
             let mut ids = Vec::with_capacity(heads);
             for table in &self.tables {
@@ -379,7 +383,7 @@ mod tests {
         fs::write(&dir, [0u8; 64]).unwrap();
         let table = Table {
             file: Arc::new((
-                MmapReadOnly::open_random(&dir).unwrap(),
+                Arc::new(MmapReadOnly::open_random(&dir).unwrap()),
                 File::open(&dir).unwrap(),
             )),
             offset: 0,
