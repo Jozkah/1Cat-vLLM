@@ -219,6 +219,17 @@ OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
 OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
     OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
 
+// The same step as onecat_comm_all_reduce_begin does it: the copy engines carry
+// the rows while the stream goes on with other work, and
+// onecat_comm_all_reduce_end finishes it (at most 2 of both kinds in flight).
+// Full-mesh NVLink or direct PCIe P2P, 2 or 4 ranks, not in a graph. Each rank
+// finishes ceil(num_tokens / ranks) rows, and only those rows of its
+// `residual_inout` are updated. `residual_out` (optional, on all ranks or none)
+// takes the finished residual of all rows, laid out like `residual_inout`.
+OnecatStatus onecat_comm_sandwich_norm_begin(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, void* residual_out,
+    OnecatStream stream, uint64_t* out_token);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {

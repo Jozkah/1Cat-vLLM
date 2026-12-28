@@ -4,11 +4,13 @@
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+mod attention;
 mod budget;
 mod dflash2;
 mod draft_ring;
 mod layers;
 mod runner;
+mod two_part;
 mod types;
 mod vision;
 
@@ -34,11 +36,12 @@ use crate::blocks::dflash2::{
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
-    StepStagingConfig, UnifiedLmHead, resolve_max_batch,
+    StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
 
 use self::layers::forward_backbone;
+use self::two_part::StagedParts;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
@@ -51,6 +54,7 @@ pub struct MuseGlimmerRank {
     scratch: MuseGlimmerScratch,
     accel: AccelerationProfile,
     step_io: StepDeviceStaging,
+    two_part_meta: TwoPartMetaBuf,
     lm_head: UnifiedLmHead,
     lm_head_scaled_in_weight: bool,
     dflash2: Option<SharedDFlash2Engine>,
@@ -370,6 +374,7 @@ impl MuseGlimmerRank {
         let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
         let max_blocks_per_seq_cap = (graph_max_kv_len as usize).div_ceil(block_size).max(1);
 
+        let two_part_meta = TwoPartMetaBuf::alloc(sess, max_batch, stream)?;
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
@@ -512,6 +517,7 @@ impl MuseGlimmerRank {
             scratch,
             accel: plan.accel.clone(),
             step_io,
+            two_part_meta,
             lm_head,
             lm_head_scaled_in_weight,
             dflash2,
@@ -635,6 +641,8 @@ impl MuseGlimmerRank {
             swa_slot_mapping: self.swa_slot_mapping_ptr(),
             swa_block_table: self.swa_block_table_ptr(),
         };
+        let meta = &mut self.two_part_meta;
+        let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;
         let completed = forward_backbone(
             sess,
             comm,
@@ -652,6 +660,7 @@ impl MuseGlimmerRank {
             cancel,
             stream,
             self.vision.as_mut(),
+            two_part.as_ref(),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
