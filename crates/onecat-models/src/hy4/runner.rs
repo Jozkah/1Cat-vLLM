@@ -15,6 +15,7 @@ use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session};
 
 use crate::{GraphCaptureDims, ModelRunner, StepInput};
 
+use super::ffn::Flow;
 use super::{Hy4Rank, at, at_mut};
 
 impl Hy4Rank {
@@ -37,6 +38,7 @@ impl Hy4Rank {
     fn head(
         &self,
         sess: &Session,
+        flow: &mut Flow,
         rows: i32,
         wanted: Option<&[i32]>,
         stream: OnecatStream,
@@ -45,6 +47,7 @@ impl Hy4Rank {
         let (from, rows) = match wanted {
             Some([]) => return Ok(ptr::null()),
             Some(list) => {
+                self.settle(flow, rows, stream)?;
                 let ids = at_mut(&s.last_visible, 0);
                 ops_mem::memcpy_h2d_slice_async(ids, list, stream)?;
                 // The streams are FP32: twice as many FP16 numbers a row.
@@ -61,7 +64,14 @@ impl Hy4Rank {
             None => (at(&s.streams, 0), rows),
         };
         let last = DeviceMutPtr::from_buf(&self.lm_head.d_last_hidden);
-        self.read_streams(&self.head_mix, self.final_norm, from, last, rows, stream)?;
+        self.read_streams(
+            flow,
+            &self.head_mix,
+            self.final_norm,
+            (from, last),
+            rows,
+            stream,
+        )?;
         self.lm_head.project_and_local_argmax(
             sess,
             at(&self.lm_head.d_last_hidden, 0),
@@ -107,16 +117,25 @@ impl ModelRunner for Hy4Rank {
             (window, window),
             stream,
         )?;
-        let mut lists_done = false;
+        let (mut flow, mut lists_done) = (Flow::default(), false);
         for (l, (layer, cache)) in self.layers.iter().zip(&self.caches).enumerate() {
             if let Some(ngram) = &layer.ngram {
+                self.settle(&mut flow, rows, stream)?;
                 self.run_ngram(sess, l, ngram, rows, stream)?;
             }
-            self.run_attention(sess, comm, (layer, cache), dims, lists_done, stream)?;
+            self.run_attention(
+                sess,
+                comm,
+                &mut flow,
+                (layer, cache),
+                dims,
+                lists_done,
+                stream,
+            )?;
             lists_done |= layer.attn.index.is_some();
-            self.run_ffn(sess, comm, layer, rows, stream)?;
+            self.run_ffn(sess, comm, &mut flow, layer, rows, stream)?;
         }
-        self.head(sess, rows, logit_token_indices, stream)
+        self.head(sess, &mut flow, rows, logit_token_indices, stream)
     }
 
     fn prepare_graph_capture(

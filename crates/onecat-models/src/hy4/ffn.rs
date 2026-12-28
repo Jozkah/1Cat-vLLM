@@ -2,13 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! What a block reads from the streams and adds to them, and the feed-forward block.
 
+use std::ptr;
+
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
-    OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc, OnecatStream, Session,
+    OnecatHcPlainStepDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 
 use crate::blocks::moe_dispatch::MoeForwardArgs;
@@ -17,18 +19,58 @@ use crate::blocks::require_comm;
 use super::weights::{Layer, Mix, Mlp};
 use super::{Hy4Rank, at, at_mut};
 
+/// Rows up to which a pass goes from block to block in two launches.
+const SHORT_ROWS: i32 = 64;
+
+/// What a pass carries from one block to the next.
+#[derive(Default)]
+pub(super) struct Flow {
+    /// The norm of the block output in `s.out` that the streams do not have yet.
+    to_add: Option<DevicePtr>,
+    /// Which of the two buffers has the weights of that output.
+    post: usize,
+}
+
 impl Hy4Rank {
-    /// The block's normed input in `s.normed`, and in `s.post` the weights of its output.
+    /// The next block's normed input, into `out`, and in `flow` the weights that its output gets. A short
+    /// pass adds the output of the block before in the same launches.
     pub(super) fn read_streams(
         &self,
+        flow: &mut Flow,
         mix: &Mix,
         norm: DevicePtr,
-        streams: DevicePtr,
-        out: DeviceMutPtr,
+        (streams, out): (DevicePtr, DeviceMutPtr),
         rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let s = &self.s;
+        let post = |i: usize| at_mut(&s.post[i], 0).as_typed_mut_ptr::<f32>();
+        if rows <= SHORT_ROWS {
+            let to_add = flow.to_add.take();
+            ops_mhc::hc_plain_step_fp16(
+                &OnecatHcPlainStepDesc {
+                    block_out_fp16: to_add.map_or(ptr::null(), |_| s.out.as_ptr()),
+                    out_norm_w_fp16: to_add.map_or(ptr::null(), |norm| norm.as_ptr()),
+                    prev_post_fp32: post(flow.post).cast_const(),
+                    streams_fp32: streams.as_typed_ptr::<f32>().cast_mut(),
+                    fn_weight_fp16: mix.weight.as_ptr(),
+                    scale_fp32: mix.scale.as_typed_ptr::<f32>(),
+                    base_fp32: mix.base.as_typed_ptr::<f32>(),
+                    in_norm_w_fp16: norm.as_ptr(),
+                    out_fp16: out.as_mut_ptr(),
+                    out_post_fp32: post(1 - flow.post),
+                    sums_fp32: at_mut(&s.mixes, 0).as_typed_mut_ptr::<f32>(),
+                    num_tokens: rows,
+                    hidden_size: self.shape.hidden,
+                    norm_eps: self.shape.eps,
+                    hc_eps: self.cfg.stream_eps,
+                },
+                stream,
+            )?;
+            flow.post = 1 - flow.post;
+            return Ok(());
+        }
+        self.settle(flow, rows, stream)?;
         ops_mhc::hc_mixes_collapse_norm_fp16(
             &OnecatHcMixesDesc {
                 hidden_fp32: streams.as_typed_ptr::<f32>(),
@@ -36,7 +78,7 @@ impl Hy4Rank {
                 scale_fp32: mix.scale.as_typed_ptr::<f32>(),
                 base_fp32: mix.base.as_typed_ptr::<f32>(),
                 out_pre_fp32: at_mut(&s.pre, 0).as_typed_mut_ptr::<f32>(),
-                out_post_fp32: at_mut(&s.post, 0).as_typed_mut_ptr::<f32>(),
+                out_post_fp32: post(flow.post),
                 out_comb_fp32: at_mut(&s.comb, 0).as_typed_mut_ptr::<f32>(),
                 ws_mixes_fp32: at_mut(&s.mixes, 0).as_typed_mut_ptr::<f32>(),
                 num_tokens: rows,
@@ -51,25 +93,36 @@ impl Hy4Rank {
         )
     }
 
-    /// Sums `s.out` over the ranks, norms it and adds it to each stream with its weight.
+    /// Sums `s.out` over the ranks. It is added to the streams when they are read next.
     pub(super) fn write_streams(
         &self,
+        flow: &mut Flow,
         comm: Option<&Comm>,
         norm: DevicePtr,
         rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        let s = &self.s;
+        let out = &self.s.out;
         if self.shape.tp > 1 {
             ops_comm::all_reduce(
                 require_comm(comm, "Hy4 block output")?,
-                at(&s.out, 0),
-                at_mut(&s.out, 0),
+                at(out, 0),
+                at_mut(out, 0),
                 rows as usize * self.shape.hidden as usize,
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
         }
+        flow.to_add = Some(norm);
+        Ok(())
+    }
+
+    /// Adds the output of the last block to the streams now, if that is still to be done.
+    pub(super) fn settle(&self, flow: &mut Flow, rows: i32, stream: OnecatStream) -> Result<()> {
+        let Some(norm) = flow.to_add.take() else {
+            return Ok(());
+        };
+        let s = &self.s;
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
                 input: s.out.as_ptr(),
@@ -86,7 +139,7 @@ impl Hy4Rank {
             &OnecatHcCollapseExpandDesc {
                 block_out: s.normed.as_ptr(),
                 hidden_inout_fp32: at_mut(&s.streams, 0).as_typed_mut_ptr::<f32>(),
-                post_fp32: at(&s.post, 0).as_typed_ptr::<f32>(),
+                post_fp32: at(&s.post[flow.post], 0).as_typed_ptr::<f32>(),
                 comb_fp32: at(&s.identity, 0).as_typed_ptr::<f32>(),
                 num_tokens: rows,
                 hidden_size: self.shape.hidden,
@@ -141,24 +194,18 @@ impl Hy4Rank {
         &self,
         sess: &Session,
         comm: Option<&Comm>,
+        flow: &mut Flow,
         layer: &Layer,
         rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let (s, shape) = (&self.s, &self.shape);
         let work = (s.work.as_mut_ptr(), s.work.len());
-        let streams = at(&s.streams, 0);
-        self.read_streams(
-            &layer.ffn_mix,
-            layer.ffn_norm,
-            streams,
-            at_mut(&s.normed, 0),
-            rows,
-            stream,
-        )?;
+        let streams = (at(&s.streams, 0), at_mut(&s.normed, 0));
+        self.read_streams(flow, &layer.ffn_mix, layer.ffn_norm, streams, rows, stream)?;
         let Some(moe) = &layer.experts else {
             self.mlp(sess, &layer.mlp, shape.dense_inner, 0.0, rows, stream)?;
-            return self.write_streams(comm, layer.ffn_out_norm, rows, stream);
+            return self.write_streams(flow, comm, layer.ffn_out_norm, rows, stream);
         };
         self.mlp(sess, &layer.mlp, shape.shared_inner, 0.0, rows, stream)?;
         ops_norm::moe_gate_sigmoid_bias_topk_fp16(
@@ -217,6 +264,6 @@ impl Hy4Rank {
             i64::from(rows) * i64::from(shape.hidden),
             stream,
         )?;
-        self.write_streams(comm, layer.ffn_out_norm, rows, stream)
+        self.write_streams(flow, comm, layer.ffn_out_norm, rows, stream)
     }
 }

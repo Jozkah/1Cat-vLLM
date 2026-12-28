@@ -17,6 +17,7 @@ use onecat_ops::{
 use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
 
+use super::ffn::Flow;
 use super::weights::{Attention, Layer};
 use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE, at, at_mut};
 
@@ -26,10 +27,12 @@ const ONE_TRIP_ROWS: usize = 20;
 const DIRECT_ROWS: usize = 40;
 
 impl Hy4Rank {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_attention(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
+        flow: &mut Flow,
         (layer, cache): (&Layer, &Cache),
         dims: GraphCaptureDims,
         lists_done: bool,
@@ -37,11 +40,12 @@ impl Hy4Rank {
     ) -> Result<()> {
         let (s, rows, w) = (&self.s, dims.num_tokens, &layer.attn);
         let work = (s.work.as_mut_ptr(), s.work.len());
+        let streams = (at(&s.streams, 0), at_mut(&s.normed, 0));
         self.read_streams(
+            flow,
             &layer.attn_mix,
             layer.attn_norm,
-            at(&s.streams, 0),
-            at_mut(&s.normed, 0),
+            streams,
             rows,
             stream,
         )?;
@@ -118,7 +122,7 @@ impl Hy4Rank {
             work.1,
             stream,
         )?;
-        self.write_streams(comm, w.out_norm, rows, stream)
+        self.write_streams(flow, comm, w.out_norm, rows, stream)
     }
 
     /// Rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.

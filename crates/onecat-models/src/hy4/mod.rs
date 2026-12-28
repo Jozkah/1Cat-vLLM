@@ -85,7 +85,8 @@ struct Scratch {
     normed: DeviceBuffer,
     out: DeviceBuffer,
     pre: DeviceBuffer,
-    post: DeviceBuffer,
+    /// The weights of a block's output, and room for those of the next one's.
+    post: [DeviceBuffer; 2],
     comb: DeviceBuffer,
     identity: DeviceBuffer,
     mixes: DeviceBuffer,

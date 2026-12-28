@@ -298,7 +298,7 @@ fn scratch(
         normed: half(tokens, hidden)?,
         out: half(tokens, hidden)?,
         pre: word(tokens, streams)?,
-        post: word(tokens, streams)?,
+        post: [word(tokens, streams)?, word(tokens, streams)?],
         comb: word(tokens, streams * streams)?,
         identity,
         // What the kernels ask for that split a few rows over the whole device.
