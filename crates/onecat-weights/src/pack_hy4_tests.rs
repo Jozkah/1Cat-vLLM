@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::gguf_dequant::f16_to_f32;
+use crate::gguf_dequant::{f16_to_f32, f32_to_f16};
 use crate::onecw_writer::OnecwFile;
 
 const HIDDEN: usize = 64;
@@ -205,7 +205,7 @@ fn every_rank_gets_its_heads_columns_and_experts() {
         tp_size: TP,
         dedup_replicated: false,
         skip_verify: false,
-        attention_bits: 16,
+        dense_bits: 16,
     };
     pack_hy4(&src.0, &dst.0, &opts).unwrap();
     let files: Vec<_> = (0..TP)
@@ -279,37 +279,46 @@ fn every_rank_gets_its_heads_columns_and_experts() {
 }
 
 #[test]
-fn a_matrix_in_nvfp4_has_the_ranks_parts_and_one_shared_scale() {
-    // Two ranks' halves of a [4, 64] matrix; the second one holds the largest weight.
+fn a_matrix_in_int8_has_the_ranks_codes_and_their_scales() {
     let part = |r: usize| -> Vec<u8> {
-        (0..4 * 32)
-            .flat_map(|i| {
-                crate::gguf_dequant::f32_to_f16((i + r * 100) as f32 * 0.01).to_le_bytes()
-            })
+        (0..32 * 128)
+            .flat_map(|i| f32_to_f16((i % 97 + r * 100) as f32 * 0.01).to_le_bytes())
             .collect()
     };
-    let parts = vec![part(0), part(1)];
-    let whole = sharded("a.weight".into(), vec![4, 32], parts.clone());
-    let [codes, scales] = in_nvfp4(whole).unwrap();
-    assert_eq!(
-        (codes.canon.as_str(), &codes.shape[..]),
-        ("a.weight_packed", &[4i64, 16][..])
-    );
-    assert_eq!(
-        (scales.canon.as_str(), &scales.shape[..]),
-        ("a.weight_scale", &[4i64, 2][..])
-    );
-    assert_eq!(codes.global_scale, scales.global_scale);
-    let numbers = |b: &[u8]| -> Vec<f32> {
-        b.chunks_exact(2)
-            .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-            .collect()
+    let whole = sharded("a.weight".into(), vec![32, 128], vec![part(0), part(1)]);
+    let [codes, scales] = in_int8(whole).unwrap();
+    let is = |t: &ShardedTensor, name: &str, dtype: &str, shape: [i64; 2]| {
+        assert_eq!(
+            (t.canon.as_str(), t.dtype, &t.shape[..]),
+            (name, dtype, &shape[..])
+        );
     };
-    for (r, part) in parts.iter().enumerate() {
-        let (c, s) = (&codes.per_rank[r], &scales.per_rank[r]);
-        let back = crate::pack_ops::dequant_nvfp4_to_fp16(c, s, 4, 32, codes.global_scale).unwrap();
-        for (a, b) in numbers(part).iter().zip(numbers(&back)) {
-            assert!((a - b).abs() <= 0.13 * 2.28, "rank {r}: {a} became {b}");
-        }
-    }
+    is(&codes, "a.weight_int8", "uint8", [32, 128]);
+    is(&scales, "a.weight_int8_scale", "fp16", [1, 32]);
+    // The largest weight of the second rank's rows is 1.96: its step times 128.
+    let first = f16_to_f32(u16::from_le_bytes([
+        scales.per_rank[1][0],
+        scales.per_rank[1][1],
+    ]));
+    assert!((first - 1.96 / 127.0 * 128.0).abs() < 2e-3, "{first}");
+}
+
+#[test]
+fn only_large_matrices_of_a_fitting_shape_go_in_int8() {
+    let goes = |bits, name: &str, shape: [i64; 2]| goes_in_int8(bits, name, &shape);
+    assert!(goes(8, "layers.3.mlp.expert_in.weight", [1536, 3072]));
+    assert!(goes(
+        8,
+        "layers.3.mlp.shared.gate_up_proj.weight",
+        [768, 3072]
+    ));
+    assert!(goes(
+        8,
+        "draft.layers.0.self_attn.q_b_proj.weight",
+        [2048, 1024]
+    ));
+    assert!(!goes(16, "layers.3.mlp.expert_in.weight", [1536, 3072]));
+    assert!(!goes(8, "layers.3.mlp.gate.weight", [512, 3072]));
+    assert!(!goes(8, "layers.3.self_attn.w_uv.weight", [256, 512]));
+    assert!(!goes(8, "layers.3.mlp.expert_in.weight", [1536, 3000]));
 }

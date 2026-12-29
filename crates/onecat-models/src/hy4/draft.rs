@@ -25,14 +25,16 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{SpecRoundHelpers, require_comm};
 use crate::{
-    GraphCaptureDims, LinearWeight, MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput,
-    MtpSyncInput, StepInput, spec_graph_key,
+    GraphCaptureDims, MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
+    StepInput, spec_graph_key,
 };
 
+use super::dense::Dense;
 use super::ngram::Tokens;
+use super::short::As;
 use super::sure::drafts_to_check;
-use super::weights::{Attention, Mlp, attention, linear, mlp, tensor};
-use super::{Hy4Rank, TOPK, at, at_mut, short};
+use super::weights::{Attention, Mlp, attention, mlp, tensor};
+use super::{Hy4Rank, TOPK, at, at_mut};
 
 /// Sequences that a round drafts for at once, and the most tokens it drafts for each.
 pub(super) const MOST_SEQS: usize = 8;
@@ -55,14 +57,14 @@ pub(super) struct Drafter {
     layers: Vec<DraftLayer>,
     token_norm: DevicePtr,
     hidden_norm: DevicePtr,
-    fuse: LinearWeight,
+    fuse: Dense,
     gates: DevicePtr,
     norm: DevicePtr,
     pair_token_norm: DevicePtr,
     pair_hidden_norm: DevicePtr,
     /// Gate and what it gates, from a position's hidden state and from the token picked before it.
-    from_hidden: LinearWeight,
-    from_token: LinearWeight,
+    from_hidden: Dense,
+    from_token: Dense,
     /// The whole matrix; this rank reads its part of the columns.
     down: DevicePtr,
     out: DevicePtr,
@@ -148,13 +150,13 @@ impl Drafter {
         Ok(Some(Self {
             token_norm: norm("fuse.token_norm")?,
             hidden_norm: norm("fuse.hidden_norm")?,
-            fuse: linear(arena, "draft.fuse.proj", hidden, 2 * hidden)?,
+            fuse: Dense::resolve(arena, "draft.fuse.proj", hidden, 2 * hidden)?,
             gates: tensor(arena, "draft.fuse.gates", &[FUSED as usize, hidden])?,
             norm: norm("norm")?,
             pair_token_norm: norm("correct.token_norm")?,
             pair_hidden_norm: norm("correct.hidden_norm")?,
-            from_hidden: linear(arena, "draft.correct.hidden", 2 * inner, hidden)?,
-            from_token: linear(arena, "draft.correct.token", 2 * inner, hidden)?,
+            from_hidden: Dense::resolve(arena, "draft.correct.hidden", 2 * inner, hidden)?,
+            from_token: Dense::resolve(arena, "draft.correct.token", 2 * inner, hidden)?,
             down: tensor(arena, "draft.correct.down.weight", &[rank, hidden])?,
             out: tensor(arena, "draft.correct.out.weight", &[vocab, rank])?,
             scale: ops_mem::read_device_vec(scales, MOST_STEPS, stream)?,
@@ -324,7 +326,6 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let ((sess, comm), s, shape) = (ranks, &self.s, &self.shape);
-        let work = (s.work.as_mut_ptr(), s.work.len());
         let (n, rows, width) = (dims.num_seqs, dims.num_tokens, dims.max_q_len);
         let hidden = shape.hidden;
         let ids = at(&self.step_io.d_token_ids, 0);
@@ -353,15 +354,8 @@ impl Hy4Rank {
             },
             stream,
         )?;
-        d.fuse.forward(
-            sess,
-            d.pair.as_ptr(),
-            s.normed.as_mut_ptr(),
-            n,
-            work.0,
-            work.1,
-            stream,
-        )?;
+        let fuse = [(&d.fuse, at_mut(&s.normed, 0), As::Fp16)];
+        self.products(sess, at(&d.pair, 0), &fuse, n, stream)?;
         ops_spec::dfly_block_fp16(
             &OnecatDflyBlockDesc {
                 emb_fp16: s.out.as_ptr(),
@@ -390,7 +384,7 @@ impl Hy4Rank {
             self.attention(ranks, &layer.attn, cache, list, dims, false, stream)?;
             self.add_out(d, comm, Some(layer.attn.out_norm), rows, stream)?;
             self.norm_rows(x, layer.ffn_norm, normed, rows, stream)?;
-            let inner = layer.mlp.down.in_features();
+            let inner = layer.mlp.down.cols();
             self.mlp(sess, &layer.mlp, inner, rows, stream)?;
             self.add_out(d, comm, None, rows, stream)?;
         }
@@ -400,25 +394,6 @@ impl Hy4Rank {
         self.lm_head
             .project_logits_only(sess, at(last, 0), rows, to.0, to.1, 32, 4096, stream)?;
         self.pick(ranks, d, dims, stream)
-    }
-
-    /// `x` times one of the correction's matrices.
-    fn half_correction(
-        &self,
-        sess: &Session,
-        x: DevicePtr,
-        weight: &LinearWeight,
-        out: DeviceMutPtr,
-        rows: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let both = [(out, weight.out_features())];
-        if short::fits(rows) && short::stacked(x, &[weight], &both, 0, rows, stream)? {
-            return Ok(());
-        }
-        let work = (self.s.work.as_mut_ptr(), self.s.work.len());
-        let (x, out) = (x.as_ptr(), out.as_mut_ptr());
-        weight.forward(sess, x, out, rows, work.0, work.1, stream)
     }
 
     /// Goes through the block's positions: corrects the logits by the token before, and takes the best.
@@ -432,13 +407,13 @@ impl Hy4Rank {
         let ((sess, comm), s, shape, head) = (ranks, &self.s, &self.shape, &self.lm_head);
         let (n, width, rows) = (dims.num_seqs, dims.max_q_len, dims.num_tokens);
         let (seqs, vocab) = (n as usize, head.vocab_local as usize);
-        let inner = d.from_token.out_features() / 2;
+        let inner = d.from_token.rows() / 2;
         let work = (s.work.as_mut_ptr(), s.work.len());
         let normed = at_mut(&s.normed, 0);
         let hidden = at(&head.d_last_hidden, 0);
         self.norm_rows(hidden, d.pair_hidden_norm, normed, rows, stream)?;
-        let known = at_mut(&d.known, 0);
-        self.half_correction(sess, at(&s.normed, 0), &d.from_hidden, known, rows, stream)?;
+        let known = [(&d.from_hidden, at_mut(&d.known, 0), As::Fp16)];
+        self.products(sess, at(&s.normed, 0), &known, rows, stream)?;
         let drafts = width as usize - 1;
         for j in 0..drafts {
             let last = at(&d.ids, j * seqs * 4);
@@ -447,8 +422,8 @@ impl Hy4Rank {
             let before = at_mut(&d.before, 0);
             self.embed.lookup(comm, last, before, n, stream)?;
             self.norm_rows(at(&d.before, 0), d.pair_token_norm, normed, n, stream)?;
-            let gate_up = at_mut(&s.gate_up, 0);
-            self.half_correction(sess, at(&s.normed, 0), &d.from_token, gate_up, n, stream)?;
+            let gate_up = [(&d.from_token, at_mut(&s.gate_up, 0), As::Fp16)];
+            self.products(sess, at(&s.normed, 0), &gate_up, n, stream)?;
             ops_spec::dfly_delta_fp16(
                 &OnecatDflyDeltaDesc {
                     gate_up_fp16: s.gate_up.as_ptr(),

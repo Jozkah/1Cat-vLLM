@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-//! A matrix that the packer may have put into fewer bits than the checkpoint has.
+//! A matrix as the checkpoint has it, or in INT8 if the packer was asked for that.
+
+use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
@@ -47,11 +49,30 @@ impl Dense {
         })
     }
 
-    /// The matrix if it is in FP16, and so can share a launch with others.
-    pub(super) fn in_fp16(&self) -> Option<&LinearWeight> {
+    pub(super) fn is_int8(&self) -> bool {
+        matches!(self, Self::Int8 { .. })
+    }
+
+    pub(super) fn rows(&self) -> i32 {
         match self {
-            Self::Plain(w @ LinearWeight::Fp16 { .. }) => Some(w),
-            _ => None,
+            Self::Plain(w) => w.out_features(),
+            Self::Int8 { rows, .. } => *rows as i32,
+        }
+    }
+
+    pub(super) fn cols(&self) -> i32 {
+        match self {
+            Self::Plain(w) => w.in_features(),
+            Self::Int8 { cols, .. } => *cols as i32,
+        }
+    }
+
+    /// Where the numbers or codes are, and the scales, which FP16 has none of. `None` for other formats.
+    pub(super) fn parts(&self) -> Option<(DevicePtr, *const std::ffi::c_void)> {
+        match self {
+            Self::Plain(LinearWeight::Fp16 { weight, .. }) => Some((*weight, ptr::null())),
+            Self::Plain(_) => None,
+            Self::Int8 { codes, scales, .. } => Some((*codes, scales.as_ptr())),
         }
     }
 

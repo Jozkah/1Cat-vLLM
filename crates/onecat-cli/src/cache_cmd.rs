@@ -139,7 +139,7 @@ pub(crate) fn resolve_model_and_pack(
         mmproj: overlays.mmproj,
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
-        attention_bits: 16,
+        dense_bits: 16,
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
@@ -182,7 +182,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
-    pub(crate) attention_bits: u8,
+    pub(crate) dense_bits: u8,
     pub(crate) refresh_tokenizer: bool,
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
-                attention_bits: args.attention_bits,
+                dense_bits: args.dense_bits,
             },
         )?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
@@ -515,7 +515,7 @@ mod tests {
             mmproj: None,
             qpn2: false,
             dedup_replicated: true,
-            attention_bits: 16,
+            dense_bits: 16,
             refresh_tokenizer: true,
         }
     }

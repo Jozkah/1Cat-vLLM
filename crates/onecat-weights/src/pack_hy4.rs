@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Hy4.1-flash (`HYV4FlashForCausalLM`) into a `.1cw` file for each rank: attention, shared experts and
-//! hyper-connections in FP16, routed experts in NVFP4 (and, if asked for, the attention's largest matrices). The n-gram tables (127 GB) stay in the checkpoint:
-//! `ngram.json` says where their rows are.
+//! hyper-connections in FP16 (their large matrices in INT8 if asked for), routed experts in NVFP4. The
+//! n-gram tables (127 GB) stay in the checkpoint: `ngram.json` says where their rows are.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,6 @@ use crate::pack_qwen4_aux::{
     write_ranks_parallel,
 };
 use crate::quantize_int8::quantize_int8;
-use crate::quantize_nvfp4::{quantize_nvfp4, shared_scale};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_f32_raw, copy_support_files_with_compat,
@@ -36,9 +35,9 @@ pub struct Hy4PackOptions {
     pub tp_size: usize,
     pub dedup_replicated: bool,
     pub skip_verify: bool,
-    /// Bits of the attention's largest matrices, which the checkpoint keeps in BF16. 8: INT8, 4: NVFP4.
-    /// Anything else leaves them in FP16.
-    pub attention_bits: u8,
+    /// Bits of the large matrices that the checkpoint keeps in BF16. 8: INT8. Anything else leaves them
+    /// in FP16.
+    pub dense_bits: u8,
 }
 
 /// Rows and columns that the mixing kernels read: weights of the streams going into a block, weights of
@@ -506,19 +505,28 @@ fn rep_fp32(name: String, shape: Vec<usize>, v: &[f32]) -> PreparedRepEntry {
     }
 }
 
-/// The matrices of a layer's attention that are worth converting. In a sparse layer the queries' matrix
-/// takes one launch with that of the index as they are.
-fn in_fewer_bits(bits: u8, sparse: bool) -> &'static [&'static str] {
-    match bits {
-        4 => &[".self_attn.out_gate.weight", ".self_attn.o_proj.weight"],
-        8 if sparse => &[".self_attn.out_gate.weight", ".self_attn.o_proj.weight"],
-        8 => &[
-            ".self_attn.out_gate.weight",
-            ".self_attn.o_proj.weight",
-            ".self_attn.q_b_proj.weight",
-        ],
-        _ => &[],
-    }
+/// The large matrices outside of the experts. The router stays as it is: it decides which experts run.
+const DENSE: [&str; 14] = [
+    ".self_attn.q_a_proj.weight",
+    ".self_attn.kv_a_proj_with_mqa.weight",
+    ".self_attn.q_b_proj.weight",
+    ".self_attn.out_gate.weight",
+    ".self_attn.o_proj.weight",
+    ".indexer.query.weight",
+    ".mlp.expert_in.weight",
+    ".mlp.expert_out.weight",
+    ".gate_up_proj.weight",
+    ".down_proj.weight",
+    ".ngram.kv.weight",
+    "draft.fuse.proj.weight",
+    "draft.correct.hidden.weight",
+    "draft.correct.token.weight",
+];
+
+/// Whether a matrix goes into INT8: it is one of the large ones and has a shape that the kernels take.
+fn goes_in_int8(bits: u8, name: &str, shape: &[i64]) -> bool {
+    let fits = matches!(shape, [rows, cols] if rows % 32 == 0 && cols % 128 == 0);
+    bits == 8 && fits && DENSE.iter().any(|end| name.ends_with(end))
 }
 
 /// Codes and scales in place of a matrix in FP16.
@@ -544,28 +552,57 @@ fn in_int8(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
     ])
 }
 
-/// Codes and scales in place of a matrix in FP16.
-fn in_nvfp4(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
-    let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
-    let global_scale = shared_scale(&e.per_rank)?;
-    let parts = e
-        .per_rank
-        .iter()
-        .map(|p| quantize_nvfp4(p, rows, cols, global_scale))
-        .collect::<Result<Vec<_>>>()?;
-    let (codes, scales) = parts.into_iter().map(|q| (q.codes, q.scales)).unzip();
-    let tensor = |end: &str, dtype, width: usize, per_rank| ShardedTensor {
-        canon: format!("{}{end}", e.name),
-        dtype,
-        layout: "nvfp4_raw",
-        global_scale,
-        shape: vec![rows as i64, width as i64],
-        per_rank,
-    };
-    Ok([
-        tensor("_packed", "nvfp4_e2m1", cols / 2, codes),
-        tensor("_scale", "fp8_e4m3", cols / 16, scales),
-    ])
+/// What every rank holds, the large matrices in INT8 if asked for.
+fn emit_replicated(
+    writers: &mut [StreamingOnecwWriter],
+    entries: Vec<PreparedRepEntry>,
+    bits: u8,
+) -> Result<()> {
+    for e in entries {
+        let mut parts = vec![e];
+        if goes_in_int8(bits, &parts[0].name, &parts[0].shape) {
+            let e = parts.remove(0);
+            let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
+            let q = quantize_int8(&e.bytes, rows, cols)?;
+            let name = |end: &str| format!("{}_{end}", e.name);
+            parts.push(PreparedRepEntry {
+                name: name("int8"),
+                bytes: q.codes,
+                dtype: "uint8",
+                layout: "row_major",
+                shape: e.shape,
+            });
+            parts.push(rep_fp16(
+                name("int8_scale"),
+                vec![cols / 128, rows],
+                q.scales,
+            ));
+        }
+        for e in parts {
+            emit_rep_bytes(
+                writers, &e.name, &e.bytes, e.dtype, e.layout, e.shape, false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Every rank's part, the large matrices in INT8 if asked for.
+fn emit_sharded(
+    writers: &mut [StreamingOnecwWriter],
+    entries: Vec<PreparedShardedEntry>,
+    bits: u8,
+) -> Result<()> {
+    let (small, whole): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|e| goes_in_int8(bits, &e.name, &e.shape));
+    write_sharded_entries_parallel(writers, &whole, false)?;
+    for e in small {
+        for t in in_int8(e)? {
+            write_sharded_tensor(writers, &t)?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes `ngram.json`: for every layer with a table where its rows start and what it hashes with, and
@@ -677,34 +714,14 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
     let head = |n: &str| format!("model.hc_head.hc_head_{n}");
     whole.extend(src.mix([head("fn"), head("base"), head("scale")], "mix_head")?);
     for l in 0..=cfg.num_hidden_layers {
-        for e in std::mem::take(&mut whole) {
-            emit_rep_bytes(
-                &mut writers,
-                &e.name,
-                &e.bytes,
-                e.dtype,
-                e.layout,
-                e.shape,
-                false,
-            )?;
-        }
+        emit_replicated(&mut writers, std::mem::take(&mut whole), opts.dense_bits)?;
         if l < cfg.num_hidden_layers {
             whole = src.replicated(l)?;
         }
     }
     let draft = src.draft_layers();
     if draft > 0 {
-        for e in src.draft_replicated(draft)? {
-            emit_rep_bytes(
-                &mut writers,
-                &e.name,
-                &e.bytes,
-                e.dtype,
-                e.layout,
-                e.shape,
-                false,
-            )?;
-        }
+        emit_replicated(&mut writers, src.draft_replicated(draft)?, opts.dense_bits)?;
     }
     for w in &mut writers {
         w.finish_replicated_phase()?;
@@ -716,20 +733,7 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
     ];
     write_sharded_entries_parallel(&mut writers, &ends, false)?;
     for l in 0..cfg.num_hidden_layers {
-        let small = in_fewer_bits(opts.attention_bits, cfg.hy4.is_sparse(l));
-        let (small, whole): (Vec<_>, Vec<_>) = src
-            .sharded(l)?
-            .into_iter()
-            .partition(|e| small.iter().any(|name| e.name.ends_with(name)));
-        write_sharded_entries_parallel(&mut writers, &whole, false)?;
-        for e in small {
-            for t in match opts.attention_bits {
-                4 => in_nvfp4(e)?,
-                _ => in_int8(e)?,
-            } {
-                write_sharded_tensor(&mut writers, &t)?;
-            }
-        }
+        emit_sharded(&mut writers, src.sharded(l)?, opts.dense_bits)?;
         if l >= cfg.hy4.dense_layers {
             let experts = prepare_moe_or_dense_mlp(
                 &store,
@@ -752,7 +756,7 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
         );
     }
     if draft > 0 {
-        write_sharded_entries_parallel(&mut writers, &src.draft_sharded(draft)?, false)?;
+        emit_sharded(&mut writers, src.draft_sharded(draft)?, opts.dense_bits)?;
     }
     write_ngram(&src, seed, model_dir, out_dir)?;
 

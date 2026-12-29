@@ -45,7 +45,7 @@ pub struct HfPackOptions {
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
     /// Hy4.1: bits of the attention's largest matrices (16, 8 or 4).
-    pub attention_bits: u8,
+    pub dense_bits: u8,
 }
 
 impl Default for HfPackOptions {
@@ -61,7 +61,7 @@ impl Default for HfPackOptions {
             mmproj: None,
             prepack_qpn2: false,
             dedup_replicated: true,
-            attention_bits: 16,
+            dense_bits: 16,
         }
     }
 }

@@ -21,24 +21,24 @@ pub(super) struct Mix {
 }
 
 pub(super) struct Index {
-    pub(super) key: LinearWeight,
+    pub(super) key: Dense,
     pub(super) key_norm: DevicePtr,
     pub(super) pool_value: DevicePtr,
     pub(super) pool_gate: DevicePtr,
     pub(super) pool_bias: DevicePtr,
     pub(super) pool_norm: DevicePtr,
-    pub(super) query: LinearWeight,
-    pub(super) head_weights: LinearWeight,
+    pub(super) query: Dense,
+    pub(super) head_weights: Dense,
 }
 
 pub(super) struct Attention {
     pub(super) heads: i32,
     /// Which of the two rotations it has.
     pub(super) sparse: bool,
-    pub(super) q_a: LinearWeight,
+    pub(super) q_a: Dense,
     pub(super) q_norm: DevicePtr,
     pub(super) q_b: Dense,
-    pub(super) kv_a: LinearWeight,
+    pub(super) kv_a: Dense,
     pub(super) kv_norm: DevicePtr,
     pub(super) w_uk: DevicePtr,
     pub(super) w_uv: DevicePtr,
@@ -51,20 +51,20 @@ pub(super) struct Attention {
 }
 
 pub(super) struct Mlp {
-    pub(super) gate_up: LinearWeight,
-    pub(super) down: LinearWeight,
+    pub(super) gate_up: Dense,
+    pub(super) down: Dense,
 }
 
 pub(super) struct Experts {
-    pub(super) router: LinearWeight,
+    pub(super) router: Dense,
     pub(super) router_bias: DevicePtr,
-    pub(super) into: LinearWeight,
-    pub(super) out: LinearWeight,
+    pub(super) into: Dense,
+    pub(super) out: Dense,
     pub(super) experts: MoeExperts,
 }
 
 pub(super) struct Ngram {
-    pub(super) kv: LinearWeight,
+    pub(super) kv: Dense,
     pub(super) kv_bias: DevicePtr,
     pub(super) gate: DevicePtr,
     pub(super) offsets: DevicePtr,
@@ -122,19 +122,19 @@ fn index(arena: &WeightArena, name: &str, cfg: &ModelConfig) -> Result<Index> {
     let (c, dim) = (&cfg.hy4, cfg.hy4.index_head_dim);
     let part = |n: &str, shape: &[usize]| tensor(arena, &format!("{name}.{n}.weight"), shape);
     Ok(Index {
-        key: linear(arena, &format!("{name}.key"), dim, cfg.hidden_size)?,
+        key: Dense::resolve(arena, &format!("{name}.key"), dim, cfg.hidden_size)?,
         key_norm: part("key_norm", &[dim])?,
         pool_value: part("pool_value", &[dim, dim])?,
         pool_gate: part("pool_gate", &[dim, dim])?,
         pool_bias: part("pool_bias", &[c.index_pool, dim])?,
         pool_norm: part("pool_norm", &[dim])?,
-        query: linear(
+        query: Dense::resolve(
             arena,
             &format!("{name}.query"),
             c.index_heads * dim,
             c.q_lora_rank,
         )?,
-        head_weights: linear(
+        head_weights: Dense::resolve(
             arena,
             &format!("{name}.head_weights"),
             c.index_heads,
@@ -154,22 +154,21 @@ pub(super) fn attention(
     let (c, hidden, a) = (&cfg.hy4, cfg.hidden_size, format!("{name}.self_attn"));
     let (nope, value) = (NOPE as usize, VALUE as usize);
     let (latent, row, per_head) = (c.kv_lora_rank, c.kv_row(), nope + ROPE as usize);
-    let part = |n: &str, rows: usize, cols: usize| linear(arena, &format!("{a}.{n}"), rows, cols);
-    let dense = |n: &str, rows, cols| Dense::resolve(arena, &format!("{a}.{n}"), rows, cols);
+    let part = |n: &str, rows, cols| Dense::resolve(arena, &format!("{a}.{n}"), rows, cols);
     let of = |n: &str, shape: &[usize]| tensor(arena, &format!("{a}.{n}"), shape);
     Ok(Attention {
         heads: heads as i32,
         sparse,
         q_a: part("q_a_proj", c.q_lora_rank, hidden)?,
         q_norm: of("q_a_layernorm.weight", &[c.q_lora_rank])?,
-        q_b: dense("q_b_proj", heads * per_head, c.q_lora_rank)?,
+        q_b: part("q_b_proj", heads * per_head, c.q_lora_rank)?,
         kv_a: part("kv_a_proj_with_mqa", row, hidden)?,
         kv_norm: of("kv_a_layernorm.weight", &[latent])?,
         w_uk: of("w_uk.weight", &[heads, latent, nope])?,
         w_uv: of("w_uv.weight", &[heads, value, latent])?,
         sink: of("sink", &[heads])?,
-        gate: dense("out_gate", heads * value, hidden)?,
-        out: dense("o_proj", hidden, heads * value)?,
+        gate: part("out_gate", heads * value, hidden)?,
+        out: part("o_proj", hidden, heads * value)?,
         out_norm: of("post_proj_norm.weight", &[hidden])?,
         index: picks,
     })
@@ -177,8 +176,8 @@ pub(super) fn attention(
 
 pub(super) fn mlp(arena: &WeightArena, name: &str, hidden: usize, inner: usize) -> Result<Mlp> {
     Ok(Mlp {
-        gate_up: linear(arena, &format!("{name}.gate_up_proj"), 2 * inner, hidden)?,
-        down: linear(arena, &format!("{name}.down_proj"), hidden, inner)?,
+        gate_up: Dense::resolve(arena, &format!("{name}.gate_up_proj"), 2 * inner, hidden)?,
+        down: Dense::resolve(arena, &format!("{name}.down_proj"), hidden, inner)?,
     })
 }
 
@@ -204,10 +203,10 @@ pub(super) fn layers(arena: &WeightArena, cfg: &ModelConfig, tp: usize) -> Resul
                 None
             } else {
                 Some(Experts {
-                    router: linear(arena, &format!("{m}.gate"), cfg.num_experts, hidden)?,
+                    router: Dense::resolve(arena, &format!("{m}.gate"), cfg.num_experts, hidden)?,
                     router_bias: tensor(arena, &format!("{m}.gate.bias"), &[cfg.num_experts])?,
-                    into: linear(arena, &format!("{m}.expert_in"), c.expert_dim, hidden)?,
-                    out: linear(arena, &format!("{m}.expert_out"), hidden, c.expert_dim)?,
+                    into: Dense::resolve(arena, &format!("{m}.expert_in"), c.expert_dim, hidden)?,
+                    out: Dense::resolve(arena, &format!("{m}.expert_out"), hidden, c.expert_dim)?,
                     experts: MoeExperts::resolve(arena, &format!("{m}.experts"))?,
                 })
             };
@@ -215,7 +214,7 @@ pub(super) fn layers(arena: &WeightArena, cfg: &ModelConfig, tp: usize) -> Resul
             let (s, h, d) = (c.streams, c.ngram.heads(), c.ngram.row_dim);
             let ngram = if c.ngram.layers.contains(&l) {
                 Some(Ngram {
-                    kv: linear(arena, &format!("{n}.kv"), (s + 1) * hidden, h * d)?,
+                    kv: Dense::resolve(arena, &format!("{n}.kv"), (s + 1) * hidden, h * d)?,
                     kv_bias: tensor(arena, &format!("{n}.kv.bias"), &[s + 1, hidden])?,
                     gate: tensor(arena, &format!("{n}.gate"), &[s, hidden])?,
                     offsets: tensor(arena, &format!("{n}.offsets"), &[s, hidden])?,

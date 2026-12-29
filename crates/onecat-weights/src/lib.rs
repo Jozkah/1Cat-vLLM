@@ -50,7 +50,6 @@ mod pack_wna16_unpack;
 pub mod preflight;
 mod qsa_probe;
 mod quantize_int8;
-mod quantize_nvfp4;
 pub mod rebalance_pp;
 pub mod safetensors;
 mod slice_io;

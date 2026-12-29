@@ -9,9 +9,9 @@ use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
     OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
     OnecatGemmFp16RowsDesc, OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStatus, OnecatStream,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmMixedRowsDesc, OnecatGemmNvfp4Desc,
+    OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStatus, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -604,6 +604,24 @@ pub fn has_gemm_fp16_rows() -> bool {
 #[inline]
 pub fn gemm_fp16_rows(desc: &OnecatGemmFp16RowsDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_rows(desc, stream) })?;
+    Ok(())
+}
+
+/// Whether the loaded backend has the kernel of [`gemm_mixed_rows`] (written for SM70).
+pub fn has_gemm_mixed_rows() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let nothing = OnecatGemmMixedRowsDesc::default();
+        let status = unsafe { ffi::onecat_gemm_mixed_rows(&nothing, OnecatStream::null()) };
+        status == OnecatStatus::ONECAT_OK
+    })
+}
+
+/// The products of 1 to 32 tokens that read the same input, in one launch, over the INT8 and FP16 weights
+/// that long steps read.
+#[inline]
+pub fn gemm_mixed_rows(desc: &OnecatGemmMixedRowsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_mixed_rows(desc, stream) })?;
     Ok(())
 }
 

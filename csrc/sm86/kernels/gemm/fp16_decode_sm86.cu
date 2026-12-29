@@ -927,6 +927,14 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
 }
 
 // Not made for this architecture: short steps run on the GEMMs of longer ones.
+OnecatStatus onecat_gemm_mixed_rows(const OnecatGemmMixedRowsDesc* desc,
+                                    OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+// Not made for this architecture: short steps run on the GEMMs of longer ones.
 OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc,
                                    OnecatStream stream) {
   (void)desc;

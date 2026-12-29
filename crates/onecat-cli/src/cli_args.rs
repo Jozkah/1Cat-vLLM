@@ -319,10 +319,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
-        /// Hy4.1-flash: bits of the attention's largest matrices, which the checkpoint keeps in 16. 8 is
-        /// close to lossless, 4 is not; both are faster and leave about 1 GB a GPU for the KV pool.
+        /// Hy4.1-flash: bits of the large matrices outside of the experts, which the checkpoint keeps in
+        /// 16. 8 is close to lossless, faster, and leaves more memory for the KV pool.
         #[arg(long, default_value_t = 16, value_parser = parse_bits)]
-        attention_bits: u8,
+        dense_bits: u8,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -766,7 +766,6 @@ fn parse_bits(s: &str) -> Result<u8, String> {
     match s {
         "16" => Ok(16),
         "8" => Ok(8),
-        "4" => Ok(4),
-        _ => Err("expected 16, 8 or 4".to_string()),
+        _ => Err("expected 16 or 8".to_string()),
     }
 }

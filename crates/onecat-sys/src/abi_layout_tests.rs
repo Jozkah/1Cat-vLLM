@@ -3203,6 +3203,86 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1_row_stride),
     ),
     (
+        "OnecatGemmMixedRowsDesc",
+        None,
+        size_of::<ffi::OnecatGemmMixedRowsDesc>(),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("a"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, a),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("a1"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, a1),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("weights"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, weights),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("scales"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, scales),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("weights1"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, weights1),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("scales1"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, scales1),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("outputs"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, outputs),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, rows),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("num_parts"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, num_parts),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("gated"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, gated),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, out_fp32),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, m),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, k),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("k0"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, k0),
+    ),
+    (
+        "OnecatGemmMixedRowsDesc",
+        Some("warps"),
+        offset_of!(ffi::OnecatGemmMixedRowsDesc, warps),
+    ),
+    (
         "OnecatGemmFp16RowsDesc",
         None,
         size_of::<ffi::OnecatGemmFp16RowsDesc>(),

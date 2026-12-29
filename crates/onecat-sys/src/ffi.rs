@@ -968,6 +968,48 @@ impl Default for OnecatGemmFp16M8PackedDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmMixedRowsDesc {
+    pub a: *const c_void,
+    pub a1: *const c_void,
+    pub weights: [*const c_void; 5],
+    pub scales: [*const c_void; 5],
+    pub weights1: [*const c_void; 5],
+    pub scales1: [*const c_void; 5],
+    pub outputs: [*mut c_void; 5],
+    pub rows: [i32; 5],
+    pub num_parts: i32,
+    pub gated: i32,
+    pub out_fp32: i32,
+    pub m: i32,
+    pub k: i32,
+    pub k0: i32,
+    pub warps: i32,
+}
+
+impl Default for OnecatGemmMixedRowsDesc {
+    fn default() -> Self {
+        Self {
+            a: std::ptr::null(),
+            a1: std::ptr::null(),
+            weights: [std::ptr::null(); 5],
+            scales: [std::ptr::null(); 5],
+            weights1: [std::ptr::null(); 5],
+            scales1: [std::ptr::null(); 5],
+            outputs: [std::ptr::null_mut(); 5],
+            rows: [0; 5],
+            num_parts: 0,
+            gated: 0,
+            out_fp32: 0,
+            m: 0,
+            k: 0,
+            k0: 0,
+            warps: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGemmFp16RowsDesc {
     pub a: *const c_void,
     pub a1: *const c_void,
@@ -6896,6 +6938,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_m8_packed_split(
         desc: *const OnecatGemmFp16M8PackedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_mixed_rows(
+        desc: *const OnecatGemmMixedRowsDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_rows(

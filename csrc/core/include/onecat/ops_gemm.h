@@ -337,6 +337,30 @@ typedef struct OnecatGemmFp16RowsDesc {
 OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc,
                                    OnecatStream stream);
 
+// The products of a short step (1 <= m <= 32) that read the same input, in one launch. The matrices lie one
+// below the other: INT8 as onecat_gemm_int8_qpn8_sm70 takes it (rows a multiple of 32, columns of 128), or
+// FP16 row-major where its scale is null (columns a multiple of 64). Output i is [m, rows[i]].
+typedef struct OnecatGemmMixedRowsDesc {
+  const void* a;            // [m, k] (or [m, k0] with a1)
+  const void* a1;           // Optional [m, k - k0]: the input of the matrices beside the first ones
+  const void* weights[5];
+  const void* scales[5];
+  const void* weights1[5];  // With a1: [rows[i], k - k0], of the same kind as weights[i]
+  const void* scales1[5];
+  void* outputs[5];
+  int32_t rows[5];
+  int32_t num_parts;
+  int32_t gated;            // Bit i: SiLU of the upper half of matrix i's rows times the lower half
+  int32_t out_fp32;         // Bit i: output i is FP32
+  int32_t m;
+  int32_t k;                // All columns
+  int32_t k0;               // Columns of weights[i] with a1
+  int32_t warps;            // 0: the fastest number; benchmarks: 4, 6, 8, 12 or 16 a block
+} OnecatGemmMixedRowsDesc;
+
+OnecatStatus onecat_gemm_mixed_rows(const OnecatGemmMixedRowsDesc* desc,
+                                    OnecatStream stream);
+
 // ---- Wave-3 GEMM: Fused NVFP4 QKVZ+BA / Split-4 / M=1 Argmax, QPN8/QPN4 ----
 typedef struct OnecatNvfp4QkvzBaDesc {
   const void* a_fp16;

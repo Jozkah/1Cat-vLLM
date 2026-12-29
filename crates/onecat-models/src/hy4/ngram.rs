@@ -23,6 +23,7 @@ use serde_json::Value;
 use crate::StepInput;
 use crate::qwen4_moe::ple_lock::{lock_table_when_warm, open_shared_table};
 
+use super::short::As;
 use super::weights::Ngram;
 use super::{Hy4Rank, NGRAM_ROWS, at, at_mut};
 
@@ -341,17 +342,8 @@ impl Hy4Rank {
                 (n.heads() as i32, n.row_dim as i32),
                 stream,
             )?;
-            let work = (s.work.as_mut_ptr(), s.work.len());
-            let kv = s.ngram_kv.as_mut_ptr();
-            w.kv.forward(
-                sess,
-                s.ngram_rows.as_ptr(),
-                kv,
-                now as i32,
-                work.0,
-                work.1,
-                stream,
-            )?;
+            let kv = [(&w.kv, at_mut(&s.ngram_kv, 0), As::Fp16)];
+            self.products(sess, at(&s.ngram_rows, 0), &kv, now as i32, stream)?;
             ops_mhc::ngram_embed_gate_offsets_fp32(
                 &OnecatNgramGateOffsetsDesc {
                     kv_fp16: s.ngram_kv.as_ptr(),
