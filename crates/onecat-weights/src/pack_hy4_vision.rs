@@ -112,21 +112,6 @@ fn meta_of(root: &Value, tp: usize) -> Result<Hy4VisionMeta> {
     Ok(m)
 }
 
-/// A convolution without overlap as a product: an input row is the `side * side` patches of a square
-/// one after the other, each with all its channels.
-fn conv_as_product(v: &[f32], (out, channels, side): (usize, usize, usize)) -> Vec<f32> {
-    let cells = side * side;
-    let mut rows = vec![0.0; v.len()];
-    for o in 0..out {
-        for c in 0..channels {
-            for cell in 0..cells {
-                rows[(o * cells + cell) * channels + c] = v[(o * channels + c) * cells + cell];
-            }
-        }
-    }
-    rows
-}
-
 fn sized(src: &SafetensorsSource, key: &str, numbers: usize) -> Result<Vec<f32>> {
     let v = read_f32(src, key)?;
     if v.len() != numbers {
@@ -183,8 +168,9 @@ fn pack(model_dir: &Path, out_dir: &Path, tp: usize) -> Result<()> {
     add_rep(&mut files, "hyv.places", &v[h..], shape(places, h))?;
     let v = sized(&src, "vit.perceive.norm.weight", h)?;
     add_rep(&mut files, "hyv.merge.norm", &v, vec![h as i64])?;
+    // A convolution over squares that do not overlap is a product with rows that have the square's patches
+    // side by side for every channel, as `onecat_mgv_pixel_shuffle` puts them.
     let v = sized(&src, "vit.perceive.proj.0.weight", wide * wide)?;
-    let v = conv_as_product(&v, (wide, h, m.merge_size));
     add_rep(&mut files, "hyv.merge.0.weight", &v, shape(wide, wide))?;
     let v = sized(&src, "vit.perceive.proj.0.bias", wide)?;
     add_rep(&mut files, "hyv.merge.0.bias", &v, vec![wide as i64])?;
@@ -269,33 +255,6 @@ fn pack(model_dir: &Path, out_dir: &Path, tp: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_convolution_is_the_product_with_the_cells_of_a_square_in_a_row() {
-        // Two outputs, three channels, a square of 2x2.
-        let (out, channels, side) = (2, 3, 2);
-        let v: Vec<f32> = (0..out * channels * side * side)
-            .map(|x| x as f32)
-            .collect();
-        let picture = |c: usize, y: usize, x: usize| (1 + c * 7 + y * 3 + x) as f32;
-        let row: Vec<f32> = (0..side * side)
-            .flat_map(|cell| (0..channels).map(move |c| picture(c, cell / side, cell % side)))
-            .collect();
-        let product = conv_as_product(&v, (out, channels, side));
-        for o in 0..out {
-            let mut want = 0.0;
-            for c in 0..channels {
-                for y in 0..side {
-                    for x in 0..side {
-                        want += v[((o * channels + c) * side + y) * side + x] * picture(c, y, x);
-                    }
-                }
-            }
-            let of_row = &product[o * row.len()..][..row.len()];
-            let got: f32 = of_row.iter().zip(&row).map(|(a, b)| a * b).sum();
-            assert_eq!(got, want);
-        }
-    }
 
     #[test]
     fn the_config_gives_the_encoder_and_a_split_that_does_not_work_is_refused() {
