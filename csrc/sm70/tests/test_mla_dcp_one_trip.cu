@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -79,12 +80,15 @@ void go(int way, int rows, int heads) {
     c[i].out_partials_fp16 = r.received; c[i].lse_partials_fp32 = reinterpret_cast<float*>(r.received + sums); c[i].attn_sink_fp32 = r.sink; c[i].out_fp16 = r.out[way & 1]; c[i].peer_stride_bytes = part; c[i].num_tokens = rows; c[i].num_q_heads = heads; c[i].head_dim = 512; c[i].num_shards = W; c[i].max_position = kContext;
   }
   if (way == 5) {
-    for (int i = 0; i < W; ++i) {
+    // The ranks tell each other where their buffers are, each from a thread of its own.
+    std::vector<std::thread> ranks;
+    for (int i = 0; i < W; ++i) ranks.emplace_back([&, i] {
       OK(cudaSetDevice(i));
       a[i].out_local_fp16 = g[i].received; a[i].lse_local_fp32 = reinterpret_cast<float*>(g[i].received + sums);
       ST(onecat_attn_mla_dcp_latent576_p2p(g[i].sess, g[i].comm, &a[i], g[i].st));
       ST(onecat_attn_mla_dcp_combine_invrope(&c[i], g[i].st));
-    }
+    });
+    for (auto& t : ranks) t.join();
     return;
   }
   if (way > 0) {

@@ -6,11 +6,13 @@ use std::ptr;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
-    OnecatHcPlainStepDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatHcCollapseExpandDesc,
+    OnecatHcMixesDesc, OnecatHcPlainStepDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc,
+    OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -27,6 +29,10 @@ const SHORT_ROWS: i32 = 64;
 
 /// Rows up to which the ranks add up their parts of a block's output on the way to the next block.
 const MEET_ROWS: i32 = 8;
+
+/// Rows from which the router's scores are a product of their own: the kernel that also picks the experts reads
+/// the weights again for every 8 rows, 1.5 ms for 4,096 of them against 0.3 ms.
+const ROUTER_ROWS: i32 = 128;
 
 /// What a pass carries from one block to the next.
 #[derive(Default)]
@@ -263,9 +269,28 @@ impl Hy4Rank {
             let Dense::Plain(LinearWeight::Fp16 { weight, .. }) = &moe.router else {
                 bail!("the router's weights are not FP16");
             };
-            route.gate_weight_fp16 = weight.as_ptr();
-            route.logits_scratch = at_mut(&s.route_logits, 0).as_typed_mut_ptr::<f32>();
-            ops_norm::moe_gate_sigmoid_bias_topk_fp16(&route, stream)?;
+            if rows >= ROUTER_ROWS {
+                let desc = OnecatGemmFp16Desc {
+                    a: x.as_ptr(),
+                    b: weight.as_ptr(),
+                    bias: ptr::null(),
+                    c: s.route_logits.as_mut_ptr(),
+                    m: rows,
+                    n: shape.experts,
+                    k: shape.hidden,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    out_fp32: true,
+                    accumulate_fp32: true,
+                };
+                ops_linear::gemm_fp16(sess, &desc, stream)?;
+                route.logits_fp32 = at(&s.route_logits, 0).as_typed_ptr::<f32>();
+                ops_norm::moe_sigmoid_bias_topk_fp32(&route, stream)?;
+            } else {
+                route.gate_weight_fp16 = weight.as_ptr();
+                route.logits_scratch = at_mut(&s.route_logits, 0).as_typed_mut_ptr::<f32>();
+                ops_norm::moe_gate_sigmoid_bias_topk_fp16(&route, stream)?;
+            }
             let into = at_mut(&s.expert_in, 0);
             moe.into.forward(sess, x, into, rows, &s.work, stream)?;
         }
