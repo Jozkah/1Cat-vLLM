@@ -62,8 +62,8 @@ void in_halves(int rows, int H) {
   check(wrong == 0, "queries turned in place, rows, heads", rows, H, 0, wrong);
 }
 
-// `rows` tokens after `before` cached ones; lists of the last `topk`.
-void attention(int H, int before, int rows, int topk, bool ropes = true, bool sinks = true, bool nope = true) {
+// `rows` tokens after `before` cached ones; lists of the last `window`, `topk` places long.
+void attention(int H, int before, int rows, int topk, bool ropes = true, bool sinks = true, bool nope = true, int window = 512) {
   const int ctx = before + rows, LB = 300; std::vector<int> table(LB, -1); for (int i = 0; i * B < ctx; ++i) table[i] = (i * 7 + 5) % 256;
   std::vector<float> cs(size_t(POS) * 64); for (int p = 0; p < POS; ++p) for (int i = 0; i < 32; ++i) { const double a = p * std::pow(1e4, -i / 32.0); cs[size_t(p) * 64 + i] = float(std::cos(a)); cs[size_t(p) * 64 + 32 + i] = float(std::sin(a)); }
   const auto raw = noise(size_t(ctx) * 576, 1.5f, 5), q0 = noise(size_t(R) * rows * H * 576, 0.6f, 6); auto q = q0; for (size_t i = 0; i < q.size(); ++i) if ((i % 576 >= 512 && !ropes) || (i % 576 < 512 && !nope)) q[i] = __float2half(0.f); std::vector<half> norm(512); { const auto n = noise(512, 0.2f, 7); for (int i = 0; i < 512; ++i) norm[i] = __float2half(1.f + __half2float(n[i])); }
@@ -71,7 +71,7 @@ void attention(int H, int before, int rows, int topk, bool ropes = true, bool si
   std::vector<int> t2s(ctx, 0), pos(ctx), qsl = {0, rows}, last(rows); for (int i = 0; i < ctx; ++i) pos[i] = i; for (int i = 0; i < rows; ++i) last[i] = before + i;
   // The rotation of the queries is the prep kernel's; here they are rotated already.
   int *d_t2s = up(t2s), *d_bt = up(table), *d_qsl = up(qsl), *d_last = up(last), *list = room<int>(size_t(rows) * topk); half *d_q = up(q), *d_raw = up(raw), *d_norm = up(norm); float* d_cs = up(cs); int* d_all = up(pos);
-  ST(onecat_attn_recent_positions(d_last, list, rows, 512, topk, st));
+  ST(onecat_attn_recent_positions(d_last, list, rows, window, topk, st));
   const size_t sums = (size_t(rows) * H * 512 * 2 + 255) & ~size_t(255), part = sums + ((size_t(rows) * H * 4 + 255) & ~size_t(255)); std::vector<unsigned char*> out(R); std::vector<int8_t*> lats(R); std::vector<float*> scs(R); std::vector<half*> krs(R); void* work = room<char>(64 << 20);
   for (int r = 0; r < R; ++r) {
     int8_t* lat = room<int8_t>(size_t(65) * B * 512); float* sc = room<float>(size_t(65) * B * 8); half* rope = room<half>(size_t(65) * B * 64); lats[r] = lat; scs[r] = sc; krs[r] = rope;
@@ -90,7 +90,7 @@ void attention(int H, int before, int rows, int topk, bool ropes = true, bool si
   for (int g = 0; g < R; ++g) {  // What rank g puts together from the four.
     unsigned char* got = room<unsigned char>(part * R); for (int r = 0; r < R; ++r) OK(cudaMemcpy(got + r * part, out[r] + g * part, part, cudaMemcpyDeviceToDevice)); half* to = room<half>(size_t(rows) * H * 512); std::vector<float> mine(sink.begin() + g * H, sink.begin() + (g + 1) * H);
     OnecatMlaDcpCombineDesc c{}; c.out_partials_fp16 = got; c.lse_partials_fp32 = reinterpret_cast<float*>(got + sums); c.attn_sink_fp32 = up(mine); c.out_fp16 = to; c.peer_stride_bytes = int64_t(part); c.num_tokens = rows; c.num_q_heads = H; c.head_dim = 512; c.num_shards = R; c.max_position = POS; ST(onecat_attn_mla_dcp_combine_invrope(&c, st)); const auto have = down(to, size_t(rows) * H * 512);
-    double e = 0, s = 0; for (int i = 0; i < rows; ++i) for (int h = 0; h < H; ++h) { const half* qq = &q[((size_t(g) * rows + i) * H + h) * 576]; const int p = before + i, from = std::max(0, p - 511); std::vector<double> l; double top = mine[h]; for (int t = from; t <= p; ++t) { double v = 0; for (int d = 0; d < 512; ++d) v += double(__half2float(qq[d])) * lat[size_t(t) * 512 + d]; for (int d = 0; d < 64; ++d) v += double(__half2float(qq[512 + d])) * kr[size_t(t) * 64 + d]; l.push_back(v / 16); top = std::max(top, v / 16); }
+    double e = 0, s = 0; for (int i = 0; i < rows; ++i) for (int h = 0; h < H; ++h) { const half* qq = &q[((size_t(g) * rows + i) * H + h) * 576]; const int p = before + i, from = std::max(0, p - window + 1); std::vector<double> l; double top = mine[h]; for (int t = from; t <= p; ++t) { double v = 0; for (int d = 0; d < 512; ++d) v += double(__half2float(qq[d])) * lat[size_t(t) * 512 + d]; for (int d = 0; d < 64; ++d) v += double(__half2float(qq[512 + d])) * kr[size_t(t) * 64 + d]; l.push_back(v / 16); top = std::max(top, v / 16); }
       double z = std::exp(mine[h] - top); std::vector<double> o(512); for (int t = from; t <= p; ++t) { const double w = std::exp(l[t - from] - top); z += w; for (int d = 0; d < 512; ++d) o[d] += w * lat[size_t(t) * 512 + d]; } for (int d = 0; d < 512; ++d) { const double u = __half2float(have[(size_t(i) * H + h) * 512 + d]), v = o[d] / z; e += (u - v) * (u - v); s += v * v; } }
     if (g == 0 || std::sqrt(e / s) > 0.02) check(std::sqrt(e / s) < 0.02, "attention heads, cached, rows", H, before, rows, std::sqrt(e / s)); cudaFree(got); cudaFree(to);
   }
@@ -105,5 +105,6 @@ int main() {
   for (int m : {1, 5, 40}) for (int H : {8, 16}) in_halves(m, H);
   std::puts("-- without rope"); attention(8, 0, 5, 512, false); std::puts("-- without sink"); attention(8, 0, 5, 512, true, false); std::puts("-- rope only"); attention(8, 0, 5, 512, true, true, false); std::puts("-- one token"); attention(8, 0, 1, 512); std::puts("-- all");
   for (int H : {8, 16}) { attention(H, 0, 5, 512); attention(H, 0, 5, 2048); attention(H, 700, 1, 512); attention(H, 700, 3, 2048); attention(H, 60, 40, 512); attention(H, 900, 100, 512); }
+  std::puts("-- long passes over long lists"); attention(8, 0, 33, 2048, true, true, true, 2048); attention(8, 700, 64, 2048, true, true, true, 2048); attention(8, 3500, 50, 2048, true, true, true, 2048);
   std::puts(fails ? "FAILED" : "PASSED"); return fails != 0;
 }

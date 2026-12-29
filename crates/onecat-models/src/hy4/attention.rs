@@ -320,7 +320,7 @@ impl Hy4Rank {
             let rows = EXCHANGE_ROWS.min(total - first);
             let mine = at(&s.queries, first * query * 2);
             let linked = comm.filter(|c| ranks == 4 && c.has_nvlink_p2p());
-            let direct = linked.filter(|_| heads == 16);
+            let direct = linked.filter(|_| matches!(heads, 8 | 16));
             let (sums, part) = if direct.is_some() {
                 (full_sums, full_part)
             } else {

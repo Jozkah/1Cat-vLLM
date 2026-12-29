@@ -3,7 +3,8 @@
 // onecat_attn_mla_dcp_latent576_ll_fused with 8 and 16 heads on each of four ranks against the four launches
 // it stands for: exchange of the queries, reading, exchange of the partial sums, their combination. With
 // --bench, times of both. Then onecat_attn_mla_latent576_one_trip, which also turns the queries and stores
-// the rows of the tokens, against onecat_attn_mla_latent576_prep_fp16 before it. Exit 77 with fewer than four GPUs that NVLink joins.
+// the rows of the tokens, against onecat_attn_mla_latent576_prep_fp16 before it. And a long pass of 8 heads whose
+// kernel reads and writes the peers' memory, onecat_attn_mla_dcp_latent576_p2p, against the launches. Exit 77 with fewer than four GPUs that NVLink joins.
 #include "onecat/comm.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
@@ -22,7 +23,7 @@
 
 namespace {
 
-constexpr int W = 4, kBlock = 16, kTopk = 2048, kContext = 6000, kBlocks = kContext / kBlock + 4, kMostRows = 20, kMostHeads = 16;
+constexpr int W = 4, kBlock = 16, kTopk = 2048, kContext = 6000, kBlocks = kContext / kBlock + 4, kMostRows = 512, kMostHeads = 16;
 constexpr size_t kWork = size_t{256} << 20;
 #define OK(x) do { if (cudaError_t e = (x); e != cudaSuccess) { std::fprintf(stderr, "cuda %s line %d\n", cudaGetErrorString(e), __LINE__); std::exit(2); } } while (0)
 #define ST(x) do { if ((x) != ONECAT_OK) { std::fprintf(stderr, "%s line %d\n", onecat_last_error(), __LINE__); std::exit(2); } } while (0)
@@ -64,7 +65,7 @@ OnecatMlaLatent576PrepDesc keep(int i, int rows, int heads) {
 }
 
 // 0: launch after launch. 1: in one trip. 2: the queries turned and the rows stored first, then in one trip.
-// 3: all in one trip.
+// 3: all in one trip. 5: a long pass that reads and writes the peers' memory.
 void go(int way, int rows, int heads) {
   size_t sums;
   const size_t part = part_bytes(rows, heads, &sums);
@@ -76,6 +77,15 @@ void go(int way, int rows, int heads) {
     a[i].out_local_fp16 = r.partial; a[i].lse_local_fp32 = reinterpret_cast<float*>(r.partial + sums); a[i].workspace = r.work; a[i].workspace_bytes = kWork; a[i].peer_stride_bytes = part; a[i].num_tokens = rows; a[i].local_q_heads = heads; a[i].max_blocks_per_seq = kBlocks; a[i].block_size = kBlock; a[i].topk = kTopk;
     a[i].dcp_size = W; a[i].dcp_rank = i; a[i].virtual_dummy_block = kBlocks + 4; a[i].phys_dummy_block = kBlocks / W + 1; a[i].softmax_scale = 0.0625f;
     c[i].out_partials_fp16 = r.received; c[i].lse_partials_fp32 = reinterpret_cast<float*>(r.received + sums); c[i].attn_sink_fp32 = r.sink; c[i].out_fp16 = r.out[way & 1]; c[i].peer_stride_bytes = part; c[i].num_tokens = rows; c[i].num_q_heads = heads; c[i].head_dim = 512; c[i].num_shards = W; c[i].max_position = kContext;
+  }
+  if (way == 5) {
+    for (int i = 0; i < W; ++i) {
+      OK(cudaSetDevice(i));
+      a[i].out_local_fp16 = g[i].received; a[i].lse_local_fp32 = reinterpret_cast<float*>(g[i].received + sums);
+      ST(onecat_attn_mla_dcp_latent576_p2p(g[i].sess, g[i].comm, &a[i], g[i].st));
+      ST(onecat_attn_mla_dcp_combine_invrope(&c[i], g[i].st));
+    }
+    return;
   }
   if (way > 0) {
     for (int i = 0; i < W; ++i) {
@@ -132,7 +142,7 @@ int run(int rows, int heads, int context, int round, bool store) {
     for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); if (down(g[i], g[i].kv, g[i].cached * 512) != kept[i]) ++bad, std::printf("FAIL rank %d stores other rows\n", i); }
   } else {
     go(0, rows, heads);
-    go(1, rows, heads);
+    go(rows < 40 ? 1 : 5, rows, heads);
     sync();
   }
   double off = 0, size = 0;
@@ -166,6 +176,38 @@ void bench(int rows, int heads) {
     us[way] = ms * 1e3 / kTimes;
   }
   std::printf("%2d heads, %d rows: %.1f us in four launches or more, %.1f us together; with the rows to store %.1f us in two steps, %.1f us in one (one host thread starts all ranks)\n", heads, rows, us[0], us[1], us[2], us[3]);
+}
+
+// The kernel alone in passes of 31 rows, which the kernel for short passes takes, and in one of 512. Then both ways.
+void long_bench() {
+  double us[4];
+  for (int way : {0, 1, 2, 3}) {
+    const auto one = [&] {
+      if (way >= 2) return go(way == 2 ? 0 : 5, 512, 8);
+      size_t sums;
+      const size_t part = part_bytes(512, 8, &sums);
+      for (int i = 0; i < W; ++i) for (int first = 0; first < 512; first += way == 0 ? 31 : 512) {
+        const Rank& r = g[i];
+        OK(cudaSetDevice(i));
+        OnecatMlaDcpLatent576AttnDesc a{};
+        a.q_fp16 = r.q_all; a.c_kv_cache_i8 = r.kv; a.c_kv_scales_fp32 = r.scales; a.k_rope_cache_fp16 = r.rope; a.block_table = r.table; a.token_to_seq = r.t2s; a.query_start_loc = r.starts; a.positions = r.positions; a.token_offset = first; a.topk_indices = r.picks + size_t(first) * kTopk;
+        a.out_local_fp16 = r.partial; a.lse_local_fp32 = reinterpret_cast<float*>(r.partial + sums); a.workspace = nullptr; a.peer_stride_bytes = part; a.num_tokens = way == 0 ? std::min(31, 512 - first) : 512; a.local_q_heads = 8; a.max_blocks_per_seq = kBlocks; a.block_size = kBlock; a.topk = kTopk;
+        a.dcp_size = W; a.dcp_rank = i; a.virtual_dummy_block = kBlocks + 4; a.phys_dummy_block = kBlocks / W + 1; a.softmax_scale = 0.0625f;
+        ST(onecat_attn_mla_dcp_latent576(r.sess, &a, r.st));
+      }
+    };
+    constexpr int kTimes = 40;
+    cudaEvent_t a, b;
+    for (int i = 0; i < 4; ++i) one();
+    OK(cudaSetDevice(0)); OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); OK(cudaEventRecord(a, g[0].cs));
+    for (int i = 0; i < kTimes; ++i) one();
+    OK(cudaSetDevice(0)); OK(cudaEventRecord(b, g[0].cs));
+    sync();
+    float ms = 0;
+    OK(cudaEventElapsedTime(&ms, a, b));
+    us[way] = ms * 1e3 / kTimes;
+  }
+  std::printf(" 8 heads, 512 rows over 2,044 tokens each: the kernel for short passes %.0f us, the one for long ones %.0f us; with both exchanges %.0f us, in the peers' memory %.0f us\n", us[0], us[1], us[2], us[3]);
 }
 
 }  // namespace
@@ -208,6 +250,8 @@ int main(int argc, char** argv) {
   }
   int bad = 0;
   for (int heads : {8, 16}) for (int rows : {1, 2, 5, 8, 13, 20}) for (int context : {40, 1500, kContext}) for (bool store : {false, true}) bad += run(rows, heads, context, context % 7, store);
+  for (int rows : {40, 100, 512}) for (int context : {600, kContext}) bad += run(rows, 8, context, context % 7, false);
+  if (argc > 1 && !std::strcmp(argv[1], "--bench")) long_bench();
   if (argc > 1 && !std::strcmp(argv[1], "--bench")) for (int heads : {8, 16}) for (int rows : {1, 3, 5, 8}) bench(rows, heads);
   std::puts(bad ? "FAILED" : "PASSED");
   return bad != 0;

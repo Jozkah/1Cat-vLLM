@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::accel::{AccelDecision, SpecAccelPolicy};
+use crate::config::EngineConfig;
+use crate::model_config::ModelConfig;
+use crate::state_pool_budget::compute_unified_prefix_state_slots;
+use crate::vram_budget::target_min_kv_bytes;
 
 /// The n-gram table ("Engram"): for some layers every token looks up `heads` rows for each n-gram order.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -294,6 +298,38 @@ pub(crate) fn caches(
         block_bytes,
         snapshots,
     }
+}
+
+/// The same for an engine's settings: bytes of the paged layers, bytes of those with a window, bytes of a paged
+/// block and the number of snapshots.
+pub(crate) fn shares(
+    config: &EngineConfig,
+    model: &ModelConfig,
+    (ranks, step): (usize, usize),
+    bytes: u64,
+    prefix_ratio: f32,
+) -> (u64, u64, u64, usize) {
+    let requests = config.max_concurrency.clamp(1, 64);
+    let shape = (config.block_size, ranks.max(1));
+    let split = caches(
+        &model.hy4,
+        shape,
+        (requests, step),
+        bytes,
+        |of_snapshot, of_block, free| {
+            let min_kv = target_min_kv_bytes(config, model, of_block, free);
+            let (enabled, ratio) = (config.enable_prefix_cache, prefix_ratio);
+            compute_unified_prefix_state_slots(enabled, of_snapshot, free, requests, min_kv, ratio)
+                .0
+        },
+    );
+    let Hy4Caches {
+        paged_bytes,
+        window_bytes,
+        block_bytes,
+        snapshots,
+    } = split;
+    (paged_bytes, window_bytes, block_bytes, snapshots)
 }
 
 #[cfg(test)]

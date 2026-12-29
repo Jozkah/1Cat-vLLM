@@ -7,6 +7,7 @@
 
 #include "mla_dcp_int8_common.cuh"
 #include "mla_dcp_latent576_prefill.cuh"
+#include "mla_dcp_latent576_prefill_h32.cuh"
 
 #include <atomic>
 #include <climits>
@@ -704,6 +705,11 @@ extern "C" OnecatStatus onecat_attn_mla_dcp_latent576(
       desc->topk <= 2048) {
     return onecat::mla576_prefill::launch_mla_dcp_latent576_prefill_h64(
         desc, dev_bit, cu_stream);
+  }
+  if (desc->num_tokens >= 32 &&
+      onecat::mla576_prefill::m576_prefill_h32_fits(desc)) {
+    return onecat::mla576_prefill::launch_mla_dcp_latent576_prefill_h32<false>(
+        desc, {}, target_dev, cu_stream);
   }
 
   auto launch = [&]<int LocalH>() -> OnecatStatus {

@@ -25,6 +25,7 @@
 #include "kernels/attention/mla_dcp_latent576_detail.cuh"
 #define ONECAT_MLA576_PREFILL_P2P 1
 #include "kernels/attention/mla_dcp_latent576_prefill.cuh"
+#include "kernels/attention/mla_dcp_latent576_prefill_h32.cuh"
 #include "onecat/ops_attention_mla.h"
 
 #include <algorithm>
@@ -1245,12 +1246,13 @@ OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
     onecat::detail::set_last_error("onecat_attn_mla_dcp_latent576_p2p: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const bool eight = desc->num_tokens >= 40 && onecat::mla576_prefill::m576_prefill_h32_fits(desc);
   if (desc->dcp_size != 4 || desc->dcp_rank < 0 || desc->dcp_rank >= 4 ||
-      desc->dcp_rank != comm->rank || desc->local_q_heads != 16 ||
+      desc->dcp_rank != comm->rank || (desc->local_q_heads != 16 && !eight) ||
       comm->p2p_group == nullptr || !comm->has_nvlink_p2p ||
       comm->p2p_group->world_size != 4) {
     onecat::detail::set_last_error(
-        "onecat_attn_mla_dcp_latent576_p2p: requires 4-GPU NVLink P2P, H=16");
+        "onecat_attn_mla_dcp_latent576_p2p: requires 4-GPU NVLink P2P, H=16, or H=8 and 40 tokens");
     return ONECAT_ERR_UNSUPPORTED;
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
@@ -1294,8 +1296,8 @@ OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
     }
     OnecatStatus st = p2p_barrier(comm, stream);
     if (st != ONECAT_OK) return st;
-    st = onecat::mla576_prefill::launch_mla_dcp_latent576_prefill_h64_p2p(
-        desc, peers, target_dev, cu_stream);
+    st = eight ? onecat::mla576_prefill::launch_mla_dcp_latent576_prefill_h32<true>(desc, peers, target_dev, cu_stream)
+               : onecat::mla576_prefill::launch_mla_dcp_latent576_prefill_h64_p2p(desc, peers, target_dev, cu_stream);
     if (st != ONECAT_OK) return st;
     return p2p_barrier(comm, stream);
   }

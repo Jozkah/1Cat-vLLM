@@ -52,7 +52,8 @@ int run(int n, int k) {
     const size_t at = ((size_t(r >> 5) * (k >> 4) + (col >> 4)) * 32 + lane) * 16 + (l & 8) + ((l & 7) >> 1) + ((l & 1) << 2);
     const float scale = __half2float(s[size_t(col >> 7) * n + r]) / 128.f, is = __half2float(got[kGuard + size_t(r) * k + col]);
     wrong += is != __half2float(__float2half_rn((int(c[at]) - 128) * scale));
-    far += std::fabs(is - __half2float(w[size_t(r) * k + col])) > 0.57f * scale;
+    // Half a step, and what FP16 rounds of the scale and of the product: 2^-11 of up to 127 steps each.
+    far += std::fabs(is - __half2float(w[size_t(r) * k + col])) > (0.5f + 2 * 127.f / 2048) * scale;
   }
   const bool good = wrong + far + outside == 0;
   std::printf("%s [%4d, %4d]: %zu wrong, %zu far from what was packed, %zu written outside\n", good ? "ok  " : "FAIL", n, k, wrong, far, outside);
