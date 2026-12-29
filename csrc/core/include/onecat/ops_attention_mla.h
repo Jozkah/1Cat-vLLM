@@ -651,6 +651,13 @@ OnecatStatus onecat_attn_pooled_index_select(const uint64_t* pairs, const int32_
                                              int32_t per_shard, int32_t pool, int32_t topk,
                                              OnecatStream stream);
 
+// The heads' results in a short step (1 to 32 rows): each head's latent [rows, heads, cols] times its own
+// weight [heads, width, cols], then every number times the sigmoid of its gate. gate and out
+// [rows, heads * width]; all FP16.
+OnecatStatus onecat_attn_head_values_gated_fp16(const void* latents, const void* weight, const void* gate,
+                                                void* out, int32_t rows, int32_t heads, int32_t width,
+                                                int32_t cols, OnecatStream stream);
+
 // The last `window` positions of a row up to its own, ascending, -1 behind them: [num_rows, topk].
 OnecatStatus onecat_attn_recent_positions(const int32_t* positions, int32_t* out_tokens,
                                           int32_t num_rows, int32_t window, int32_t topk,

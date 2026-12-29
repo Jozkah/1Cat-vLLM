@@ -121,22 +121,26 @@ impl Hy4Rank {
         };
         self.attend(sess, comm, w, cache, list, dims, stream)?;
 
-        self.by_head(
-            sess,
-            (at(&s.latents, 0), LATENT, LATENT),
-            w.w_uv,
-            (at_mut(&s.heads, 0), VALUE, VALUE),
-            (w.heads, rows),
-            stream,
-        )?;
-        let values = i64::from(rows) * i64::from(w.heads * VALUE);
-        ops_norm::sigmoid_mul_fp16(
-            at(&s.heads, 0),
-            at(&s.gate, 0),
-            at_mut(&s.heads, 0),
+        let (values, gate) = (at_mut(&s.heads, 0), at(&s.gate, 0));
+        let short = ops_mla::attn_head_values_gated_fp16(
+            (at(&s.latents, 0), w.w_uv, gate),
             values,
+            (rows, w.heads),
+            (VALUE, LATENT),
             stream,
         )?;
+        if !short {
+            self.by_head(
+                sess,
+                (at(&s.latents, 0), LATENT, LATENT),
+                w.w_uv,
+                (values, VALUE, VALUE),
+                (w.heads, rows),
+                stream,
+            )?;
+            let all = i64::from(rows) * i64::from(w.heads * VALUE);
+            ops_norm::sigmoid_mul_fp16(at(&s.heads, 0), gate, values, all, stream)?;
+        }
         let (from, to) = (at(&s.heads, 0), at_mut(&s.out, 0));
         self.products(sess, from, &[(&w.out, to, As::Fp16)], rows, stream)
     }

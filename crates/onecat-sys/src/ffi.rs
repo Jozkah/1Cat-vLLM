@@ -10231,6 +10231,17 @@ crate::onecat_ffi_dispatch! {
         topk: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_head_values_gated_fp16(
+        latents: *const c_void,
+        weight: *const c_void,
+        gate: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        heads: i32,
+        width: i32,
+        cols: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_recent_positions(
         positions: *const i32,
         out_tokens: *mut i32,

@@ -692,6 +692,39 @@ pub fn attn_pooled_index_select(
     Ok(())
 }
 
+/// Each head's latent times the weight of that head, and the result times the sigmoid of `gate`, for 1 to 32
+/// rows of `heads` heads: `(width, cols)` is the shape of a head's weight. `false`, with nothing done, on a
+/// backend without the kernel (it is written for SM70) or for more rows.
+pub fn attn_head_values_gated_fp16(
+    (latents, weight, gate): (DevicePtr, DevicePtr, DevicePtr),
+    out: DeviceMutPtr,
+    (rows, heads): (i32, i32),
+    (width, cols): (i32, i32),
+    stream: OnecatStream,
+) -> Result<bool> {
+    if rows > 32 {
+        return Ok(false);
+    }
+    let status = unsafe {
+        ffi::onecat_attn_head_values_gated_fp16(
+            latents.as_ptr(),
+            weight.as_ptr(),
+            gate.as_ptr(),
+            out.as_mut_ptr(),
+            rows,
+            heads,
+            width,
+            cols,
+            stream,
+        )
+    };
+    if status == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
 /// What each row of a drafter's block reads: the tokens picked for its sequence but for the last
 /// `width`, then the block's own positions up to the row's: `[seqs * width, topk]`.
 pub fn attn_draft_lists(

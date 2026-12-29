@@ -927,6 +927,22 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
 }
 
 // Not made for this architecture: short steps run on the GEMMs of longer ones.
+OnecatStatus onecat_attn_head_values_gated_fp16(const void* latents, const void* weight,
+                                                const void* gate, void* out, int32_t rows,
+                                                int32_t heads, int32_t width, int32_t cols,
+                                                OnecatStream stream) {
+  (void)latents;
+  (void)weight;
+  (void)gate;
+  (void)out;
+  (void)rows;
+  (void)heads;
+  (void)width;
+  (void)cols;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 OnecatStatus onecat_gemm_mixed_rows(const OnecatGemmMixedRowsDesc* desc,
                                     OnecatStream stream) {
   (void)desc;
