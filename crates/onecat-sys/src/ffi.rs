@@ -10176,6 +10176,14 @@ impl Default for OnecatCommPushRmsNormF32Desc {
 }
 
 crate::onecat_ffi_dispatch! {
+    pub fn onecat_attn_mla_latent576_one_trip(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        prep: *const OnecatMlaLatent576PrepDesc,
+        desc: *const OnecatMlaDcpLatent576AttnDesc,
+        combine_desc: *const OnecatMlaDcpCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_latent576_ll_fused(
         sess: OnecatSession,
         comm: OnecatComm,

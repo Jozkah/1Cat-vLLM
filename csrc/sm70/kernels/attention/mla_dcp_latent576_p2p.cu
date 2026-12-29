@@ -962,7 +962,8 @@ inline int32_t choose_num_splits(int32_t num_tokens, int32_t blocks_a_token, siz
 inline OnecatStatus launch_m576_s1_s2(
     OnecatSession sess, OnecatComm comm,
     const OnecatMlaDcpLatent576AttnDesc* desc, OnecatStream stream,
-    int32_t& out_num_splits, float*& out_split_lse, __half*& out_split_o) {
+    int32_t& out_num_splits, float*& out_split_lse, __half*& out_split_o,
+    const OnecatMlaLatent576PrepDesc* prep = nullptr) {
   const int32_t M = desc->num_tokens;
   const int32_t has_sparse = (desc->topk > 0 && desc->topk_indices != nullptr) ? 1 : 0;
   const int32_t has_win = (desc->window_size > 0 && desc->win_ring_fp16 != nullptr) ? 1 : 0;
@@ -1015,8 +1016,37 @@ inline OnecatStatus launch_m576_s1_s2(
       (static_cast<size_t>(n_u4) * 16u <= kLlArMaxBytes) &&
       (q_chunk <= static_cast<int32_t>(kLlArBlockStrideU4)) && (g_q + M <= 80);
 
+  onecat::mla576_keep::Keep keep{};
+  if (prep != nullptr && !can_ll_q) {
+    st = onecat_attn_mla_latent576_prep_fp16(prep, stream);
+    if (st != ONECAT_OK) return st;
+    prep = nullptr;
+  }
+  if (prep != nullptr) {
+    keep.kv_a_raw = static_cast<const __half*>(prep->kv_a_raw_fp16);
+    keep.kv_norm_w = static_cast<const __half*>(prep->kv_norm_w_fp16);
+    keep.c_kv_cache_i8 = static_cast<int8_t*>(prep->c_kv_cache_i8);
+    keep.c_kv_scales_fp32 = prep->c_kv_scales_fp32;
+    keep.k_rope_cache_fp16 = static_cast<__half*>(prep->k_rope_cache_fp16);
+    keep.cos_sin_cache = prep->cos_sin_cache;
+    keep.block_table = prep->block_table;
+    keep.token_to_seq = prep->token_to_seq;
+    keep.positions = prep->positions;
+    keep.max_position = prep->max_position;
+    keep.max_blocks_per_seq = prep->max_blocks_per_seq;
+    keep.block_size = prep->block_size;
+    keep.dcp_mask = 3;
+    keep.dcp_shift = 2;
+    keep.dcp_rank = prep->dcp_rank;
+    keep.virtual_dummy_block = prep->virtual_dummy_block;
+    keep.phys_dummy_block = prep->phys_dummy_block;
+    keep.write_paged = 1;
+    keep.norm_eps = prep->norm_eps;
+  }
   if (can_ll_q) {
-    mla576_q_ag_precompact_kernel<<<g_q + M, 256, 0, cu_stream>>>(
+    const auto kernel = prep != nullptr ? mla576_q_ag_precompact_kernel<true>
+                                        : mla576_q_ag_precompact_kernel<false>;
+    kernel<<<g_q + (prep != nullptr ? 2 * M : M), 256, 0, cu_stream>>>(
         tbl, desc->dcp_rank, static_cast<const uint4*>(desc->q_fp16),
         reinterpret_cast<uint4*>(q_ag), n_u4, g_q,
         static_cast<const __half*>(desc->kv_cur_fp16), desc->block_table,
@@ -1024,19 +1054,19 @@ inline OnecatStatus launch_m576_s1_s2(
         desc->positions, desc->topk_indices, pre_buf, M, desc->token_offset,
         desc->max_blocks_per_seq, desc->block_size, desc->window_size,
         desc->topk, desc->virtual_dummy_block, desc->phys_dummy_block,
-        has_sparse, has_win);
+        has_sparse, has_win, keep);
   } else {
     st = p2p_all_gather(comm, desc->q_fp16, q_ag,
                         static_cast<size_t>(M) * H * 576u, ONECAT_DTYPE_FP16, stream);
     if (st != ONECAT_OK) return st;
-    mla576_q_ag_precompact_kernel<<<M, 256, 0, cu_stream>>>(
+    mla576_q_ag_precompact_kernel<false><<<M, 256, 0, cu_stream>>>(
         tbl, desc->dcp_rank, nullptr, nullptr, 0, 0,
         static_cast<const __half*>(desc->kv_cur_fp16), desc->block_table,
         desc->token_to_seq, desc->query_start_loc, desc->state_slots,
         desc->positions, desc->topk_indices, pre_buf, M, desc->token_offset,
         desc->max_blocks_per_seq, desc->block_size, desc->window_size,
         desc->topk, desc->virtual_dummy_block, desc->phys_dummy_block,
-        has_sparse, has_win);
+        has_sparse, has_win, keep);
   }
   st = onecat::detail::check_cuda(cudaGetLastError(), "mla576_stage1");
   if (st != ONECAT_OK) return st;
@@ -1084,6 +1114,13 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
     OnecatSession sess, OnecatComm comm,
     const OnecatMlaDcpLatent576AttnDesc* desc,
     const OnecatMlaDcpCombineDesc* combine_desc, OnecatStream stream) {
+  return onecat_attn_mla_latent576_one_trip(sess, comm, nullptr, desc, combine_desc, stream);
+}
+
+OnecatStatus onecat_attn_mla_latent576_one_trip(
+    OnecatSession sess, OnecatComm comm, const OnecatMlaLatent576PrepDesc* prep,
+    const OnecatMlaDcpLatent576AttnDesc* desc,
+    const OnecatMlaDcpCombineDesc* combine_desc, OnecatStream stream) {
   if (desc == nullptr || combine_desc == nullptr) {
     onecat::detail::set_last_error("onecat_attn_mla_dcp_latent576_ll_fused: null arg");
     return ONECAT_ERR_INVALID_ARG;
@@ -1122,10 +1159,27 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  if (prep != nullptr &&
+      (prep->q_rope_in_fp16 != desc->q_fp16 || prep->q_rope_out_fp16 != desc->q_fp16 ||
+       prep->q_in_halves != 1 || prep->q_in_stride != 576 || prep->q_out_stride != 576 ||
+       prep->q_in_offset != 512 || prep->q_out_offset != 512 ||
+       prep->num_q_heads != desc->local_q_heads || prep->num_tokens != desc->num_tokens ||
+       prep->dcp_size != 4 || prep->dcp_rank != desc->dcp_rank || prep->write_paged != 1 ||
+       prep->direct_ring_write != 0 || prep->kv_normed_out_fp16 != nullptr ||
+       desc->win_ring_fp16 != nullptr || desc->token_offset != 0 || !prep->kv_a_raw_fp16 ||
+       !prep->kv_norm_w_fp16 || !prep->c_kv_cache_i8 || !prep->c_kv_scales_fp32 ||
+       !prep->k_rope_cache_fp16 || !prep->cos_sin_cache || !prep->block_table ||
+       !prep->token_to_seq || !prep->positions || prep->max_position <= 0 ||
+       prep->max_blocks_per_seq <= 0 || prep->block_size <= 0)) {
+    onecat::detail::set_last_error("onecat_attn_mla_latent576_one_trip: the two descriptors do not fit");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+
   int32_t num_splits = 1;
   float* split_lse = nullptr;
   __half* split_o = nullptr;
-  OnecatStatus st = launch_m576_s1_s2(sess, comm, desc, stream, num_splits, split_lse, split_o);
+  OnecatStatus st = launch_m576_s1_s2(sess, comm, desc, stream, num_splits, split_lse, split_o,
+                                      prep);
   if (st != ONECAT_OK) return st;
 
   const int32_t M = desc->num_tokens;

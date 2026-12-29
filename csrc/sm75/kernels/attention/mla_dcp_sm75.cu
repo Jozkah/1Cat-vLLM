@@ -951,6 +951,14 @@ extern "C" OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
   return ONECAT_ERR_UNSUPPORTED;
 }
 
+extern "C" OnecatStatus onecat_attn_mla_latent576_one_trip(
+    OnecatSession, OnecatComm, const OnecatMlaLatent576PrepDesc*, const OnecatMlaDcpLatent576AttnDesc*,
+    const OnecatMlaDcpCombineDesc*, OnecatStream) {
+  onecat::detail::set_last_error(
+      "onecat_attn_mla_latent576_one_trip: full-mesh NVLink P2P TP4 only");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 extern "C" OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
     OnecatSession /*sess*/, OnecatComm /*comm*/,
     const OnecatMlaDcpLatent576AttnDesc* /*desc*/,

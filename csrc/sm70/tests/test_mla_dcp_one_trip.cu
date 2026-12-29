@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // onecat_attn_mla_dcp_latent576_ll_fused with 8 and 16 heads on each of four ranks against the four launches
 // it stands for: exchange of the queries, reading, exchange of the partial sums, their combination. With
-// --bench, times of both. Exit 77 with fewer than four GPUs that NVLink joins.
+// --bench, times of both. Then onecat_attn_mla_latent576_one_trip, which also turns the queries and stores
+// the rows of the tokens, against onecat_attn_mla_latent576_prep_fp16 before it. Exit 77 with fewer than four GPUs that NVLink joins.
 #include "onecat/comm.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
@@ -36,7 +37,10 @@ struct Rank {
   float *scales, *sink;
   int32_t *table, *t2s, *starts, *positions, *picks;
   char *partial, *received;
+  half *raw, *norm;
+  float* turns;
   void* work;
+  size_t cached;
 };
 Rank g[W];
 
@@ -50,6 +54,17 @@ size_t part_bytes(int rows, int heads, size_t* sums) {
   return *sums + (size_t(rows) * heads * 4 + 255) / 256 * 256;
 }
 
+OnecatMlaLatent576PrepDesc keep(int i, int rows, int heads) {
+  const Rank& r = g[i];
+  OnecatMlaLatent576PrepDesc p{};
+  p.q_rope_in_fp16 = p.q_rope_out_fp16 = r.q; p.kv_a_raw_fp16 = r.raw; p.kv_norm_w_fp16 = r.norm; p.c_kv_cache_i8 = r.kv; p.c_kv_scales_fp32 = r.scales; p.k_rope_cache_fp16 = r.rope; p.cos_sin_cache = r.turns; p.block_table = r.table; p.token_to_seq = r.t2s; p.positions = r.positions;
+  p.num_tokens = rows; p.num_q_heads = heads; p.q_in_stride = p.q_out_stride = 576; p.q_in_offset = p.q_out_offset = 512; p.q_in_halves = 1; p.max_position = kContext; p.max_blocks_per_seq = kBlocks; p.block_size = kBlock; p.dcp_size = W; p.dcp_rank = i; p.virtual_dummy_block = kBlocks + 4;
+  p.phys_dummy_block = kBlocks / W + 1; p.write_paged = 1; p.norm_eps = 1e-5f;
+  return p;
+}
+
+// 0: launch after launch. 1: in one trip. 2: the queries turned and the rows stored first, then in one trip.
+// 3: all in one trip.
 void go(int way, int rows, int heads) {
   size_t sums;
   const size_t part = part_bytes(rows, heads, &sums);
@@ -60,10 +75,16 @@ void go(int way, int rows, int heads) {
     a[i].q_fp16 = way == 0 ? r.q_all : r.q; a[i].c_kv_cache_i8 = r.kv; a[i].c_kv_scales_fp32 = r.scales; a[i].k_rope_cache_fp16 = r.rope; a[i].block_table = r.table; a[i].token_to_seq = r.t2s; a[i].query_start_loc = r.starts; a[i].positions = r.positions; a[i].topk_indices = r.picks;
     a[i].out_local_fp16 = r.partial; a[i].lse_local_fp32 = reinterpret_cast<float*>(r.partial + sums); a[i].workspace = r.work; a[i].workspace_bytes = kWork; a[i].peer_stride_bytes = part; a[i].num_tokens = rows; a[i].local_q_heads = heads; a[i].max_blocks_per_seq = kBlocks; a[i].block_size = kBlock; a[i].topk = kTopk;
     a[i].dcp_size = W; a[i].dcp_rank = i; a[i].virtual_dummy_block = kBlocks + 4; a[i].phys_dummy_block = kBlocks / W + 1; a[i].softmax_scale = 0.0625f;
-    c[i].out_partials_fp16 = r.received; c[i].lse_partials_fp32 = reinterpret_cast<float*>(r.received + sums); c[i].attn_sink_fp32 = r.sink; c[i].out_fp16 = r.out[way]; c[i].peer_stride_bytes = part; c[i].num_tokens = rows; c[i].num_q_heads = heads; c[i].head_dim = 512; c[i].num_shards = W; c[i].max_position = kContext;
+    c[i].out_partials_fp16 = r.received; c[i].lse_partials_fp32 = reinterpret_cast<float*>(r.received + sums); c[i].attn_sink_fp32 = r.sink; c[i].out_fp16 = r.out[way & 1]; c[i].peer_stride_bytes = part; c[i].num_tokens = rows; c[i].num_q_heads = heads; c[i].head_dim = 512; c[i].num_shards = W; c[i].max_position = kContext;
   }
-  if (way == 1) {
-    for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_attn_mla_dcp_latent576_ll_fused(g[i].sess, g[i].comm, &a[i], &c[i], g[i].st)); }
+  if (way > 0) {
+    for (int i = 0; i < W; ++i) {
+      OK(cudaSetDevice(i));
+      const auto p = keep(i, rows, heads);
+      if (way == 2) ST(onecat_attn_mla_latent576_prep_fp16(&p, g[i].st));
+      if (way == 3) { ST(onecat_attn_mla_latent576_one_trip(g[i].sess, g[i].comm, &p, &a[i], &c[i], g[i].st)); }
+      else ST(onecat_attn_mla_dcp_latent576_ll_fused(g[i].sess, g[i].comm, &a[i], &c[i], g[i].st));
+    }
     return;
   }
   for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_comm_all_gather(g[i].comm, g[i].q, g[i].q_all, size_t(rows) * heads * 576, ONECAT_DTYPE_FP16, g[i].st)); }
@@ -75,7 +96,7 @@ void go(int way, int rows, int heads) {
 void sync() { for (Rank& r : g) OK(cudaStreamSynchronize(r.cs)); }
 
 // `context`: tokens that are there; every row stands at one of the last places.
-int run(int rows, int heads, int context, int round) {
+int run(int rows, int heads, int context, int round, bool store) {
   std::mt19937 e(rows * 100 + heads + round);
   std::vector<int32_t> positions(rows), picks(size_t(rows) * kTopk, -1);
   for (int t = 0; t < rows; ++t) {
@@ -92,11 +113,29 @@ int run(int rows, int heads, int context, int round) {
     fill(g[i], g[i].positions, positions); fill(g[i], g[i].picks, picks);
     fill(g[i], g[i].q, halves(size_t(rows) * heads * 576, 1.0f, 500 + i * 7 + round));
   }
-  go(0, rows, heads);
-  go(1, rows, heads);
-  sync();
-  double off = 0, size = 0;
   int bad = 0;
+  if (store) {
+    const auto row = [&](int i, int t) { const int vb = positions[t] / kBlock; return vb % W == i ? (vb / W) * kBlock + positions[t] % kBlock : -1; };
+    go(2, rows, heads);
+    sync();
+    std::vector<std::vector<int8_t>> kept(W);
+    for (int i = 0; i < W; ++i) {
+      OK(cudaSetDevice(i));
+      kept[i] = down(g[i], g[i].kv, g[i].cached * 512);
+      for (int t = 0; t < rows; ++t) if (const int at = row(i, t); at >= 0) {
+        OK(cudaMemsetAsync(g[i].kv + size_t(at) * 512, 1, 512, g[i].cs)); OK(cudaMemsetAsync(g[i].scales + size_t(at) * 8, 0, 32, g[i].cs)); OK(cudaMemsetAsync(g[i].rope + size_t(at) * 64, 0, 128, g[i].cs));
+      }
+      fill(g[i], g[i].q, halves(size_t(rows) * heads * 576, 1.0f, 500 + i * 7 + round));  // Not turned again.
+    }
+    go(3, rows, heads);
+    sync();
+    for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); if (down(g[i], g[i].kv, g[i].cached * 512) != kept[i]) ++bad, std::printf("FAIL rank %d stores other rows\n", i); }
+  } else {
+    go(0, rows, heads);
+    go(1, rows, heads);
+    sync();
+  }
+  double off = 0, size = 0;
   for (int i = 0; i < W; ++i) {
     OK(cudaSetDevice(i));
     const auto x = down(g[i], g[i].out[0], size_t(rows) * heads * 512), y = down(g[i], g[i].out[1], size_t(rows) * heads * 512);
@@ -107,14 +146,14 @@ int run(int rows, int heads, int context, int round) {
     }
   }
   if (off > 4e-3 * size || size < 1e-3) bad = 1;
-  std::printf("%s %2d heads, %2d rows, context %d: off by %.1e of %.1e\n", bad ? "FAIL" : "ok  ", heads, rows, context, off, size);
+  std::printf("%s %2d heads, %2d rows, context %d%s: off by %.1e of %.1e\n", bad ? "FAIL" : "ok  ", heads, rows, context, store ? ", rows stored" : "", off, size);
   std::fflush(stdout);
   return bad;
 }
 
 void bench(int rows, int heads) {
-  double us[2];
-  for (int way : {0, 1}) {
+  double us[4];
+  for (int way : {0, 1, 2, 3}) {
     constexpr int kTimes = 200;
     cudaEvent_t a[W], b[W];
     for (int i = 0; i < 10; ++i) go(way, rows, heads);
@@ -126,7 +165,7 @@ void bench(int rows, int heads) {
     OK(cudaEventElapsedTime(&ms, a[0], b[0]));
     us[way] = ms * 1e3 / kTimes;
   }
-  std::printf("%2d heads, %d rows: %.1f us in four launches or more, %.1f us together (one host thread starts all ranks)\n", heads, rows, us[0], us[1]);
+  std::printf("%2d heads, %d rows: %.1f us in four launches or more, %.1f us together; with the rows to store %.1f us in two steps, %.1f us in one (one host thread starts all ranks)\n", heads, rows, us[0], us[1], us[2], us[3]);
 }
 
 }  // namespace
@@ -160,12 +199,15 @@ int main(int argc, char** argv) {
     std::vector<float> scales(cached * 8), sink(kMostHeads);
     for (auto& x : scales) x = 0.004f + 0.00001f * (e() % 400);
     for (auto& x : sink) x = 0.01f * (e() % 300);
+    std::vector<float> turns(size_t(kContext) * 64);
+    for (int p = 0; p < kContext; ++p) for (int k = 0; k < 32; ++k) { const double a = p * std::pow(1e4, -k / 32.0); turns[size_t(p) * 64 + k] = float(std::cos(a)); turns[size_t(p) * 64 + 32 + k] = float(std::sin(a)); }
+    fill(r, r.turns = room<float>(turns.size()), turns); fill(r, r.raw = room<half>(size_t(kMostRows) * 576), halves(size_t(kMostRows) * 576, 1.2f, 41)); fill(r, r.norm = room<half>(512), halves(512, 0.8f, 42)); r.cached = cached;
     fill(r, r.kv = room<int8_t>(kv.size()), kv); fill(r, r.scales = room<float>(scales.size()), scales); fill(r, r.rope = room<half>(cached * 64), halves(cached * 64, 0.7f, 900 + i)); fill(r, r.sink = room<float>(kMostHeads), sink);
     OnecatMlaDcpLatent576AttnDesc none{}; OnecatMlaDcpCombineDesc no{};
     ST(onecat_attn_mla_dcp_latent576_ll_fused(r.sess, r.comm, &none, &no, r.st));
   }
   int bad = 0;
-  for (int heads : {8, 16}) for (int rows : {1, 2, 5, 8, 13, 20}) for (int context : {40, 1500, kContext}) bad += run(rows, heads, context, context % 7);
+  for (int heads : {8, 16}) for (int rows : {1, 2, 5, 8, 13, 20}) for (int context : {40, 1500, kContext}) for (bool store : {false, true}) bad += run(rows, heads, context, context % 7, store);
   if (argc > 1 && !std::strcmp(argv[1], "--bench")) for (int heads : {8, 16}) for (int rows : {1, 3, 5, 8}) bench(rows, heads);
   std::puts(bad ? "FAILED" : "PASSED");
   return bad != 0;

@@ -8,6 +8,7 @@
 // Zero Torch / Python / getenv. Strict SM70 zero-spill (lmem == 0B, regs <= 128).
 #pragma once
 
+#include "kernels/attention/mla_latent576_keep.cuh"
 #include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/mla_dcp_int8_common.cuh"
 
@@ -144,6 +145,9 @@ static __device__ __forceinline__ void dequant_i8x16_store_v3(
 //   - If g_q == 0: PreCompact-only mode (fallback large-M callers after p2p_all_gather)
 //   - 0 bytes stack frame, 0 bytes spill, <= 64 regs, 128B SMEM
 // ============================================================================
+// kTurn: the queries come as the projection gives them, their last 64 numbers in halves and not turned yet;
+// they are turned on the way, and `num_tokens` more blocks write the tokens' own rows into the cache.
+template <bool kTurn>
 __global__ __launch_bounds__(256, 3) void mla576_q_ag_precompact_kernel(
     const P2PDevTable* __restrict__ tbl, int self,
     const uint4* __restrict__ q_in_u4, uint4* __restrict__ q_ag_u4,
@@ -159,7 +163,7 @@ __global__ __launch_bounds__(256, 3) void mla576_q_ag_precompact_kernel(
     int32_t num_tokens, int32_t token_offset, int32_t max_blocks_per_seq,
     int32_t block_size, int32_t window_size, int32_t topk,
     int32_t virtual_dummy_block, int32_t phys_dummy_block,
-    int32_t has_sparse, int32_t has_win) {
+    int32_t has_sparse, int32_t has_win, const onecat::mla576_keep::Keep keep) {
   const int tid = static_cast<int>(threadIdx.x);
   const int bid = static_cast<int>(blockIdx.x);
 
@@ -176,12 +180,32 @@ __global__ __launch_bounds__(256, 3) void mla576_q_ag_precompact_kernel(
     const int32_t len = max(0, min(n_u4, beg + chunk) - beg);
     const int p1 = (self + 1) & 3, p2 = (self + 2) & 3, p3 = (self + 3) & 3;
     const size_t self_off = static_cast<size_t>(self) * kChanU4 + base_loc;
+    const auto query = [&](int32_t at) {
+      const uint4 v = __ldg(q_in_u4 + at);
+      if constexpr (!kTurn) return v;
+      const int32_t part = at % 72 - 64;  // A head has 72 of 8 numbers, the last 8 of them turned.
+      if (part < 0) return v;
+      const int32_t token = at / (n_u4 / num_tokens);
+      const int32_t p = min(max(__ldg(keep.positions + token_offset + token), 0), keep.max_position - 1);
+      const float4* cs = reinterpret_cast<const float4*>(keep.cos_sin_cache + static_cast<int64_t>(p) * 64) + (part & 3) * 2;
+      const uint4 w = __ldg(q_in_u4 + (part < 4 ? at + 4 : at - 4));
+      const float4 c0 = __ldg(cs), c1 = __ldg(cs + 1), s0 = __ldg(cs + 8), s1 = __ldg(cs + 9);
+      const float sign = part < 4 ? -1.0f : 1.0f;  // x cos - y sin, or y cos + x sin
+      const auto two = [&](uint32_t own, uint32_t other, float ca, float cb, float sa, float sb) {
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&own));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&other));
+        const half2 h = __floats2half2_rn(a.x * ca + sign * b.x * sa, a.y * cb + sign * b.y * sb);
+        return *reinterpret_cast<const uint32_t*>(&h);
+      };
+      return make_uint4(two(v.x, w.x, c0.x, c0.y, s0.x, s0.y), two(v.y, w.y, c0.z, c0.w, s0.z, s0.w),
+                        two(v.z, w.z, c1.x, c1.y, s1.x, s1.y), two(v.w, w.w, c1.z, c1.w, s1.z, s1.w));
+    };
     {
       uint4* const dst1 = tbl->ll_ar_buf[parity][p1] + self_off;
       uint4* const dst2 = tbl->ll_ar_buf[parity][p2] + self_off;
       uint4* const dst3 = tbl->ll_ar_buf[parity][p3] + self_off;
       for (int32_t off = tid; off < len; off += 256) {
-        const uint4 v = __ldg(q_in_u4 + beg + off);
+        const uint4 v = query(beg + off);
         const uint4 ev = ll_ar_escape_u4<true>(v);
         st_volatile_v4_u32(dst1 + off, ev);
         st_volatile_v4_u32(dst2 + off, ev);
@@ -209,6 +233,14 @@ __global__ __launch_bounds__(256, 3) void mla576_q_ag_precompact_kernel(
   }
 
   const int32_t tok = bid - g_q;
+  if constexpr (kTurn) {
+    if (tok >= num_tokens) {
+      __shared__ alignas(16) __half s_kv[576];
+      __shared__ float s_red[8];
+      onecat::mla576_keep::keep_row(keep, token_offset + tok - num_tokens, s_kv, s_red);
+      return;
+    }
+  }
   if (tok >= num_tokens) return;
 
   __shared__ int32_t s_wcnt[8];

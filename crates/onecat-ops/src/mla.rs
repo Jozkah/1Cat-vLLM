@@ -569,6 +569,29 @@ pub fn attn_mla_dcp_latent576_p2p(
     Ok(())
 }
 
+/// [`attn_mla_dcp_latent576_ll_fused`] with [`attn_mla_latent576_prep_fp16`] in the launch that sends the
+/// queries around, if `prep` is there.
+pub fn attn_mla_latent576_one_trip(
+    sess: &Session,
+    comm: &Comm,
+    prep: Option<&OnecatMlaLatent576PrepDesc>,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    combine_desc: &OnecatMlaDcpCombineDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_latent576_one_trip(
+            sess.raw(),
+            comm.raw(),
+            prep.map_or(std::ptr::null(), std::ptr::from_ref),
+            desc,
+            combine_desc,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn attn_mla_dcp_latent576_ll_fused(
     sess: &Session,

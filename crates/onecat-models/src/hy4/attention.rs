@@ -25,7 +25,7 @@ use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE,
 
 /// Up to so many tokens the queries, the reading and the sums go in one trip, and from so many on a
 /// rank writes its sums straight into the memory of the others.
-const ONE_TRIP_ROWS: usize = 20;
+const ONE_TRIP_ROWS: i32 = 20;
 const DIRECT_ROWS: usize = 40;
 
 impl Hy4Rank {
@@ -99,7 +99,13 @@ impl Hy4Rank {
             ways.push((&index.query, at_mut(&s.index_query, 0), As::Fp16));
         }
         self.products(sess, at(&s.q_latent, 0), &ways, rows, stream)?;
-        self.keep_rows(w, cache, dims, stream)?;
+        // In a short pass the rows can wait for the launch that sends the queries around.
+        let keep = self.keep_rows(w, cache, dims);
+        let one_trip = self.one_trip(comm, w.heads, rows);
+        let later = one_trip.is_some() && matches!(w.queries, Queries::Whole(_));
+        if !later {
+            ops_mla::attn_mla_latent576_prep_fp16(&keep, stream)?;
+        }
         if let Queries::Twice { w_uk, .. } = w.queries {
             self.by_head(
                 sess,
@@ -119,7 +125,8 @@ impl Hy4Rank {
             }
             _ => bail!("nothing says which tokens the block reads"),
         };
-        self.attend(sess, comm, w, cache, list, dims, stream)?;
+        let later = later.then_some(&keep);
+        self.attend(sess, (comm, one_trip, later), w, cache, list, dims, stream)?;
 
         let (values, gate) = (at_mut(&s.heads, 0), at(&s.gate, 0));
         let short = ops_mla::attn_head_values_gated_fp16(
@@ -163,14 +170,20 @@ impl Hy4Rank {
         Ok(())
     }
 
-    /// Rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.
+    /// The ranks if a pass can send its queries around, read, and get the sums back in one go. All ranks
+    /// take the same way, since they see the same sizes.
+    fn one_trip<'c>(&self, comm: Option<&'c Comm>, heads: i32, rows: i32) -> Option<&'c Comm> {
+        let fits = self.shape.dcp == 4 && rows <= ONE_TRIP_ROWS && matches!(heads, 8 | 16);
+        comm.filter(|c| fits && c.has_nvlink_p2p())
+    }
+
+    /// What rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.
     fn keep_rows(
         &self,
         w: &Attention,
         cache: &Cache,
         dims: GraphCaptureDims,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> OnecatMlaLatent576PrepDesc {
         let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
         let rope = if w.sparse {
             &self.sparse_rope
@@ -181,39 +194,36 @@ impl Hy4Rank {
             Queries::Twice { .. } => (&s.heads, NOPE + ROPE, NOPE, 0),
             Queries::Whole(_) => (&s.queries, ROW, LATENT, 1),
         };
-        ops_mla::attn_mla_latent576_prep_fp16(
-            &OnecatMlaLatent576PrepDesc {
-                q_rope_in_fp16: given.as_ptr(),
-                q_rope_out_fp16: s.queries.as_mut_ptr(),
-                kv_a_raw_fp16: s.kv.as_ptr(),
-                kv_norm_w_fp16: w.kv_norm.as_ptr(),
-                c_kv_cache_i8: cache.latent.as_mut_ptr(),
-                c_kv_scales_fp32: at_mut(&cache.scales, 0).as_typed_mut_ptr::<f32>(),
-                k_rope_cache_fp16: cache.rope.as_mut_ptr(),
-                cos_sin_cache: at(rope, 0).as_typed_ptr::<f32>(),
-                block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
-                token_to_seq: at(&io.d_token_to_seq, 0).as_typed_ptr::<i32>(),
-                positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
-                num_tokens: dims.num_tokens,
-                num_q_heads: w.heads,
-                q_in_stride: stride,
-                q_in_offset: offset,
-                q_in_halves: halves,
-                q_out_stride: ROW,
-                q_out_offset: LATENT,
-                max_position: shape.max_position,
-                max_blocks_per_seq: dims.max_blocks_per_seq,
-                block_size: shape.block,
-                dcp_size: shape.dcp as i32,
-                dcp_rank: shape.dcp_rank as i32,
-                virtual_dummy_block: shape.dummy_block,
-                phys_dummy_block: shape.phys_dummy_block,
-                write_paged: 1,
-                norm_eps: shape.eps,
-                ..Default::default()
-            },
-            stream,
-        )
+        OnecatMlaLatent576PrepDesc {
+            q_rope_in_fp16: given.as_ptr(),
+            q_rope_out_fp16: s.queries.as_mut_ptr(),
+            kv_a_raw_fp16: s.kv.as_ptr(),
+            kv_norm_w_fp16: w.kv_norm.as_ptr(),
+            c_kv_cache_i8: cache.latent.as_mut_ptr(),
+            c_kv_scales_fp32: at_mut(&cache.scales, 0).as_typed_mut_ptr::<f32>(),
+            k_rope_cache_fp16: cache.rope.as_mut_ptr(),
+            cos_sin_cache: at(rope, 0).as_typed_ptr::<f32>(),
+            block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
+            token_to_seq: at(&io.d_token_to_seq, 0).as_typed_ptr::<i32>(),
+            positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
+            num_tokens: dims.num_tokens,
+            num_q_heads: w.heads,
+            q_in_stride: stride,
+            q_in_offset: offset,
+            q_in_halves: halves,
+            q_out_stride: ROW,
+            q_out_offset: LATENT,
+            max_position: shape.max_position,
+            max_blocks_per_seq: dims.max_blocks_per_seq,
+            block_size: shape.block,
+            dcp_size: shape.dcp as i32,
+            dcp_rank: shape.dcp_rank as i32,
+            virtual_dummy_block: shape.dummy_block,
+            phys_dummy_block: shape.phys_dummy_block,
+            write_paged: 1,
+            norm_eps: shape.eps,
+            ..Default::default()
+        }
     }
 
     /// Multiplies each head's numbers by a matrix of its own. `from` and `to`: where, the numbers from one
@@ -254,7 +264,11 @@ impl Hy4Rank {
     fn attend(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
+        (comm, one_trip, keep): (
+            Option<&Comm>,
+            Option<&Comm>,
+            Option<&OnecatMlaLatent576PrepDesc>,
+        ),
         w: &Attention,
         cache: &Cache,
         (list, topk): (DevicePtr, i32),
@@ -273,7 +287,6 @@ impl Hy4Rank {
             let rows = EXCHANGE_ROWS.min(total - first);
             let mine = at(&s.queries, first * query * 2);
             let linked = comm.filter(|c| ranks == 4 && c.has_nvlink_p2p());
-            let one_trip = linked.filter(|_| total <= ONE_TRIP_ROWS && matches!(heads, 8 | 16));
             let direct = linked.filter(|_| heads == 16);
             let (sums, part) = if direct.is_some() {
                 (full_sums, full_part)
@@ -326,11 +339,10 @@ impl Hy4Rank {
                 group2_layout: 0,
                 ..Default::default()
             };
-            // The ranks take the same way, since all of them see the same sizes.
             let own = at(&s.queries, 0);
             if let Some(c) = one_trip {
                 let (read, join) = (read(own, &s.received), join(&s.received));
-                ops_mla::attn_mla_dcp_latent576_ll_fused(sess, c, &read, &join, stream)?;
+                ops_mla::attn_mla_latent576_one_trip(sess, c, keep, &read, &join, stream)?;
                 return Ok(());
             }
             if let Some(c) = direct {

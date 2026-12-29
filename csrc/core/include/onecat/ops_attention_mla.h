@@ -518,6 +518,14 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
     const OnecatMlaDcpLatent576AttnDesc* desc,
     const OnecatMlaDcpCombineDesc* combine_desc, OnecatStream stream);
 
+// The same with what onecat_attn_mla_latent576_prep_fp16 does first, in the launch that sends the queries
+// around. `prep` turns desc->q_fp16 where it is (q_in_halves) and writes the paged cache only; queries in
+// desc->q_fp16 may be left as they came. NULL: that has been done.
+OnecatStatus onecat_attn_mla_latent576_one_trip(
+    OnecatSession sess, OnecatComm comm, const OnecatMlaLatent576PrepDesc* prep,
+    const OnecatMlaDcpLatent576AttnDesc* desc,
+    const OnecatMlaDcpCombineDesc* combine_desc, OnecatStream stream);
+
 typedef struct OnecatMlaIdxWkWprojDesc {
   const void* normed_fp16;        // [num_tokens, k] FP16
   const void* wk_fp8_codes;       // [n_wk, k] row-major FP8 E4M3

@@ -109,7 +109,7 @@ impl Drafter {
         (tp, steps, places): (usize, usize, usize),
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if steps == 0 || !arena.has("draft.fuse.proj.weight") {
+        if steps == 0 || !arena.has("draft.fuse.gates") {
             return Ok(None);
         }
         let (c, hidden) = (&model.hy4, model.hidden_size);

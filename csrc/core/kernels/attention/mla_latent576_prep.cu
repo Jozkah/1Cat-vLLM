@@ -5,6 +5,7 @@
 // FP16 k_rope Paged Write, and 576-Dim FP16 SWA Window Ring Write / Commit).
 // Portable across SM70 & SM86. Zero Torch / Python / getenv. lmem == 0B.
 
+#include "kernels/attention/mla_latent576_keep.cuh"
 #include "kernels/common/core_common.cuh"
 #include "onecat/ops_attention_mla.h"
 
@@ -13,9 +14,9 @@
 
 namespace {
 
-using onecat::sm70::block_reduce_sum;
+using onecat::mla576_keep::Keep;
+using onecat::mla576_keep::keep_row;
 using onecat::sm70::check_kernel_launch;
-using onecat::sm70::warp_reduce_max;
 
 __host__ __device__ __forceinline__ int32_t m576_pow2_shift(int32_t x) {
   int32_t s = 0;
@@ -23,34 +24,10 @@ __host__ __device__ __forceinline__ int32_t m576_pow2_shift(int32_t x) {
   return s;
 }
 
-__device__ __forceinline__ int32_t m576_dcp_filter_block(
-    int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
-  if (vb < 0) return -1;
-  if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
-    return phys_dummy_block;
-  }
-  if (dcp_mask == 0) return vb;
-  return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
-}
-
 __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
     const __half* __restrict__ q_rope_in, __half* __restrict__ q_rope_out,
-    const __half* __restrict__ kv_a_raw, const __half* __restrict__ kv_norm_w,
-    __half* __restrict__ kv_normed_out, __half* __restrict__ win_ring_fp16,
-    int8_t* __restrict__ c_kv_cache_i8, float* __restrict__ c_kv_scales_fp32,
-    __half* __restrict__ k_rope_cache_fp16,
-    const float* __restrict__ cos_sin_cache,
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ state_slots,
-    const int32_t* __restrict__ positions, int32_t num_tokens,
-    int32_t num_q_heads, int32_t q_in_stride, int32_t q_in_offset,
-    int32_t q_out_stride, int32_t q_out_offset, int32_t max_position,
-    int32_t max_blocks_per_seq, int32_t block_size, int32_t win_ring_len,
-    int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block, int32_t write_paged,
-    int32_t direct_ring_write, int32_t q_in_halves, float norm_eps) {
+    const Keep keep, int32_t num_tokens, int32_t num_q_heads, int32_t q_in_stride,
+    int32_t q_in_offset, int32_t q_out_stride, int32_t q_out_offset, int32_t q_in_halves) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t y_blk = static_cast<int32_t>(blockIdx.y);
@@ -58,11 +35,8 @@ __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const int32_t pos = __ldg(positions + tok);
-  int32_t rp = pos;
-  if (rp < 0) rp = 0;
-  if (rp >= max_position) rp = max_position - 1;
-  const float* cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
+  const int32_t rp = min(max(__ldg(keep.positions + tok), 0), keep.max_position - 1);
+  const float* cs = keep.cos_sin_cache + static_cast<int64_t>(rp) * 64;
 
   // Q rope blocks (8 warps = 8 heads per CTA, interleaved -> half-split [0..32, 32..64]).
   if (y_blk > 0) {
@@ -85,89 +59,10 @@ __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
     return;
   }
 
-  // KV block (y_blk == 0): 256 threads = 8 warps = 8 groups of 64 dims for c_kv[512].
+  // The row's own part (y_blk == 0).
   __shared__ alignas(16) __half s_kv[576];
   __shared__ float s_red[8];
-
-  const __half* raw_row = kv_a_raw + static_cast<int64_t>(tok) * 576;
-  const float2 xv = __half22float2(
-      __ldg(reinterpret_cast<const half2*>(raw_row) + tid));
-  const float sq = fmaf(xv.x, xv.x, xv.y * xv.y);
-  const float tot_sq = block_reduce_sum<8>(sq, s_red);
-  const float inv_rms = rsqrtf(tot_sq * (1.0f / 512.0f) + norm_eps);
-
-  const float2 wv = __half22float2(
-      __ldg(reinterpret_cast<const half2*>(kv_norm_w) + tid));
-  const half2 nh = __floats2half2_rn(xv.x * inv_rms * wv.x,
-                                     xv.y * inv_rms * wv.y);
-  reinterpret_cast<half2*>(s_kv)[tid] = nh;
-
-  // Warp 0 rotates k_rope[512..576] (interleaved -> half-split matching Q).
-  if (warp == 0) {
-    const float c = __ldg(cs + lane);
-    const float s = __ldg(cs + 32 + lane);
-    const float a = __half2float(__ldg(raw_row + 512 + lane * 2));
-    const float b = __half2float(__ldg(raw_row + 512 + lane * 2 + 1));
-    s_kv[512 + lane] = __float2half_rn(a * c - b * s);
-    s_kv[512 + 32 + lane] = __float2half_rn(b * c + a * s);
-  }
-  __syncthreads();
-
-  // Optional contiguous 576-dim FP16 write (`kv_normed_out` and/or `win_ring`).
-  if (tid < 72) {  // 72 * 8 = 576 halfs
-    const uint4 val = reinterpret_cast<const uint4*>(s_kv)[tid];
-    if (kv_normed_out != nullptr) {
-      reinterpret_cast<uint4*>(kv_normed_out +
-                               static_cast<int64_t>(tok) * 576)[tid] = val;
-    }
-    if (direct_ring_write != 0 && win_ring_fp16 != nullptr && pos >= 0) {
-      const int32_t seq = __ldg(token_to_seq + tok);
-      if (seq >= 0) {
-        const int32_t slot = __ldg(state_slots + seq);
-        if (slot >= 0) {
-          __half* dst =
-              win_ring_fp16 +
-              (static_cast<int64_t>(slot) * win_ring_len + (pos % win_ring_len)) *
-                  576;
-          reinterpret_cast<uint4*>(dst)[tid] = val;
-        }
-      }
-    }
-  }
-
-  // Optional DCP-filtered paged write: per-64-group symmetric INT8 c_kv[512] + FP16 k_rope[64].
-  if (write_paged == 0 || pos < 0 || c_kv_cache_i8 == nullptr ||
-      c_kv_scales_fp32 == nullptr || k_rope_cache_fp16 == nullptr) {
-    return;
-  }
-  const int32_t seq = __ldg(token_to_seq + tok);
-  if (seq < 0) return;
-  const int32_t lb = pos / block_size;
-  if (lb < 0 || lb >= max_blocks_per_seq) return;
-  const int32_t vb =
-      __ldg(block_table + static_cast<int64_t>(seq) * max_blocks_per_seq + lb);
-  const int32_t pb = m576_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank,
-                                           virtual_dummy_block, phys_dummy_block);
-  if (pb < 0) return;
-  const int64_t dst_row =
-      static_cast<int64_t>(pb) * block_size + (pos - lb * block_size);
-
-  // Each of the 8 warps quantizes its 64-element group of c_kv[512].
-  const float2 nf = __half22float2(nh);
-  const float amax = warp_reduce_max(fmaxf(fabsf(nf.x), fabsf(nf.y)));
-  const float scale = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
-  const float inv_scale = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
-  const int32_t q0 = max(-127, min(127, __float2int_rn(nf.x * inv_scale)));
-  const int32_t q1 = max(-127, min(127, __float2int_rn(nf.y * inv_scale)));
-  reinterpret_cast<uint16_t*>(c_kv_cache_i8 + dst_row * 512 + warp * 64)[lane] =
-      static_cast<uint16_t>((q0 & 0xFF) | ((q1 & 0xFF) << 8));
-  if (lane == 0) {
-    c_kv_scales_fp32[dst_row * 8 + warp] = scale;
-  }
-  if (tid < 8) {  // 8 * 8 = 64 halfs
-    reinterpret_cast<uint4*>(k_rope_cache_fp16 + dst_row * 64)[tid] =
-        reinterpret_cast<const uint4*>(s_kv + 512)[tid];
-  }
+  keep_row(keep, tok, s_kv, s_red);
 }
 
 __global__ __launch_bounds__(256, 4) void mla_ring576_commit_fp16_kernel(
@@ -241,23 +136,36 @@ OnecatStatus onecat_attn_mla_latent576_prep_fp16(
   const int32_t q_blks = has_q ? ((desc->num_q_heads + 7) / 8) : 0;
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(1 + q_blks));
+  const Keep keep{static_cast<const __half*>(desc->kv_a_raw_fp16),
+                  static_cast<const __half*>(desc->kv_norm_w_fp16),
+                  static_cast<__half*>(desc->kv_normed_out_fp16),
+                  static_cast<__half*>(desc->win_ring_fp16),
+                  static_cast<int8_t*>(desc->c_kv_cache_i8),
+                  desc->c_kv_scales_fp32,
+                  static_cast<__half*>(desc->k_rope_cache_fp16),
+                  desc->cos_sin_cache,
+                  desc->block_table,
+                  desc->token_to_seq,
+                  desc->state_slots,
+                  desc->positions,
+                  desc->max_position,
+                  desc->max_blocks_per_seq,
+                  desc->block_size,
+                  desc->win_ring_len,
+                  dcp_size - 1,
+                  m576_pow2_shift(dcp_size),
+                  desc->dcp_rank,
+                  desc->virtual_dummy_block,
+                  desc->phys_dummy_block,
+                  desc->write_paged,
+                  desc->direct_ring_write,
+                  desc->norm_eps};
   mla_latent576_prep_fp16_kernel<<<grid, 256, 0,
                                    onecat::detail::unwrap_stream(stream)>>>(
       static_cast<const __half*>(desc->q_rope_in_fp16),
-      static_cast<__half*>(desc->q_rope_out_fp16),
-      static_cast<const __half*>(desc->kv_a_raw_fp16),
-      static_cast<const __half*>(desc->kv_norm_w_fp16),
-      static_cast<__half*>(desc->kv_normed_out_fp16),
-      static_cast<__half*>(desc->win_ring_fp16),
-      static_cast<int8_t*>(desc->c_kv_cache_i8), desc->c_kv_scales_fp32,
-      static_cast<__half*>(desc->k_rope_cache_fp16), desc->cos_sin_cache,
-      desc->block_table, desc->token_to_seq, desc->state_slots, desc->positions,
-      desc->num_tokens, desc->num_q_heads, desc->q_in_stride, desc->q_in_offset,
-      desc->q_out_stride, desc->q_out_offset, desc->max_position,
-      desc->max_blocks_per_seq, desc->block_size, desc->win_ring_len,
-      dcp_size - 1, m576_pow2_shift(dcp_size), desc->dcp_rank,
-      desc->virtual_dummy_block, desc->phys_dummy_block, desc->write_paged,
-      desc->direct_ring_write, desc->q_in_halves, desc->norm_eps);
+      static_cast<__half*>(desc->q_rope_out_fp16), keep, desc->num_tokens,
+      desc->num_q_heads, desc->q_in_stride, desc->q_in_offset,
+      desc->q_out_stride, desc->q_out_offset, desc->q_in_halves);
   return check_kernel_launch("onecat_attn_mla_latent576_prep_fp16");
 }
 
