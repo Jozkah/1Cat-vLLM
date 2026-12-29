@@ -426,6 +426,10 @@ OnecatStatus onecat_int8_qpn8_quant_pack_fp16(const void* const* srcs,
                                               int32_t num_srcs, void* dst_codes,
                                               void* dst_scales_f16, int32_t k,
                                               OnecatStream stream);
+// The [n, k] matrix of such codes and scales in FP16, row after row, in `out`.
+OnecatStatus onecat_int8_qpn8_to_fp16(const void* codes, const void* scales_f16,
+                                      void* out, int32_t n, int32_t k,
+                                      OnecatStream stream);
 
 typedef struct OnecatGemmInt8Qpn8Desc {
   const void* a;

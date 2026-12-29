@@ -1026,6 +1026,19 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
   return ONECAT_OK;
 }
 
+// Not made for this architecture: its INT8 products take long passes themselves.
+OnecatStatus onecat_int8_qpn8_to_fp16(const void* codes, const void* scales_f16,
+                                      void* out, int32_t n, int32_t k,
+                                      OnecatStream stream) {
+  (void)codes;
+  (void)scales_f16;
+  (void)out;
+  (void)n;
+  (void)k;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 // Not made for this architecture: short steps run on the GEMMs of longer ones.
 OnecatStatus onecat_attn_head_values_gated_fp16(const void* latents, const void* weight,
                                                 const void* gate, void* out, int32_t rows,

@@ -7,15 +7,18 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmInt8Qpn8Desc, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatGemmInt8Qpn8Desc,
+    OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
 
+use super::at_mut;
 use super::weights::{linear, tensor};
 
-/// Rows that the INT8 kernels take at once.
+/// Rows that the INT8 kernels take at once. A longer pass writes the matrix out in FP16 first, since its
+/// products are twice as fast.
 const INT8_ROWS: usize = 512;
 
 pub(super) enum Dense {
@@ -97,6 +100,24 @@ impl Dense {
                 cols,
             } => (codes, scales, rows, cols),
         };
+        if tokens as usize > INT8_ROWS && work.len() >= rows * cols * 2 {
+            let (to, shape) = (at_mut(work, 0), (rows as i32, cols as i32));
+            ops_linear::int8_qpn8_to_fp16((codes, scales), to, shape, stream)?;
+            let desc = OnecatGemmFp16Desc {
+                a: x.as_ptr(),
+                b: work.as_ptr(),
+                bias: ptr::null(),
+                c: out.as_mut_ptr(),
+                m: tokens,
+                n: rows as i32,
+                k: cols as i32,
+                alpha: 1.0,
+                beta: 0.0,
+                out_fp32: false,
+                accumulate_fp32: true,
+            };
+            return ops_linear::gemm_fp16(sess, &desc, stream);
+        }
         for first in (0..tokens as usize).step_by(INT8_ROWS) {
             let outs = [out.byte_add(first * rows * 2)];
             let widths = [rows as i32];

@@ -6972,6 +6972,14 @@ crate::onecat_ffi_dispatch! {
         k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_int8_qpn8_to_fp16(
+        codes: *const c_void,
+        scales_f16: *const c_void,
+        out: *mut c_void,
+        n: i32,
+        k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_gemm_int8_qpn8_sm70(
         desc: *const OnecatGemmInt8Qpn8Desc,
         stream: OnecatStream,

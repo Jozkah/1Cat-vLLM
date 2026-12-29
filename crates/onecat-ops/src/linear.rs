@@ -664,6 +664,27 @@ pub fn int8_qpn8_quant_pack_fp16(
     Ok(())
 }
 
+/// Writes an INT8 matrix of `n` rows and `k` columns out in FP16.
+#[inline]
+pub fn int8_qpn8_to_fp16(
+    (codes, scales_f16): (DevicePtr, DevicePtr),
+    out: DeviceMutPtr,
+    (n, k): (i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_int8_qpn8_to_fp16(
+            codes.as_ptr(),
+            scales_f16.as_ptr(),
+            out.as_mut_ptr(),
+            n,
+            k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_int8_qpn8_sm70(desc: &OnecatGemmInt8Qpn8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_int8_qpn8_sm70(desc, stream) })?;
