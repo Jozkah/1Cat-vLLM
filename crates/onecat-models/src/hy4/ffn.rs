@@ -11,8 +11,8 @@ use onecat_ops::mhc as ops_mhc;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatHcCollapseExpandDesc,
-    OnecatHcMixesDesc, OnecatHcPlainStepDesc, OnecatMoeSigmoidTopkDesc, OnecatRmsNormDesc,
-    OnecatStream, Session,
+    OnecatHcMixesDesc, OnecatHcPlainStepDesc, OnecatHcTransitionDesc, OnecatMoeSigmoidTopkDesc,
+    OnecatRmsNormDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -101,15 +101,43 @@ impl Hy4Rank {
             flow.post = 1 - flow.post;
             return Ok(());
         }
-        self.settle(flow, rows, stream)?;
-        ops_mhc::hc_mixes_collapse_norm_fp16(
-            &OnecatHcMixesDesc {
-                hidden_fp32: streams.as_typed_ptr::<f32>(),
-                fn_weight_fp16: mix.weight.as_ptr(),
-                scale_fp32: mix.scale.as_typed_ptr::<f32>(),
-                base_fp32: mix.base.as_typed_ptr::<f32>(),
+        self.add_parts(flow, rows, stream)?;
+        let Some(to_add) = flow.to_add.take() else {
+            return ops_mhc::hc_mixes_collapse_norm_fp16(
+                &OnecatHcMixesDesc {
+                    hidden_fp32: streams.as_typed_ptr::<f32>(),
+                    fn_weight_fp16: mix.weight.as_ptr(),
+                    scale_fp32: mix.scale.as_typed_ptr::<f32>(),
+                    base_fp32: mix.base.as_typed_ptr::<f32>(),
+                    out_pre_fp32: at_mut(&s.pre, 0).as_typed_mut_ptr::<f32>(),
+                    out_post_fp32: post(flow.post),
+                    out_comb_fp32: at_mut(&s.comb, 0).as_typed_mut_ptr::<f32>(),
+                    ws_mixes_fp32: at_mut(&s.mixes, 0).as_typed_mut_ptr::<f32>(),
+                    num_tokens: rows,
+                    hidden_size: self.shape.hidden,
+                    norm_eps: self.shape.eps,
+                    hc_eps: self.cfg.stream_eps,
+                    sinkhorn_iters: 1,
+                },
+                norm,
+                out,
+                stream,
+            );
+        };
+        // The streams of a long pass are far larger than any cache: one launch adds the output to them and
+        // works out the next weights as it goes through them.
+        self.norm_out(to_add, rows, stream)?;
+        ops_mhc::hc_expand_and_mixes_fp32(
+            &OnecatHcTransitionDesc {
+                prev_block_out: s.normed.as_ptr(),
+                hidden_inout_fp32: streams.as_typed_ptr::<f32>().cast_mut(),
+                prev_post_fp32: post(flow.post).cast_const(),
+                prev_comb_fp32: at(&s.identity, 0).as_typed_ptr::<f32>(),
+                next_fn_weight_fp16: mix.weight.as_ptr(),
+                next_scale_fp32: mix.scale.as_typed_ptr::<f32>(),
+                next_base_fp32: mix.base.as_typed_ptr::<f32>(),
                 out_pre_fp32: at_mut(&s.pre, 0).as_typed_mut_ptr::<f32>(),
-                out_post_fp32: post(flow.post),
+                out_post_fp32: post(1 - flow.post),
                 out_comb_fp32: at_mut(&s.comb, 0).as_typed_mut_ptr::<f32>(),
                 ws_mixes_fp32: at_mut(&s.mixes, 0).as_typed_mut_ptr::<f32>(),
                 num_tokens: rows,
@@ -117,9 +145,22 @@ impl Hy4Rank {
                 norm_eps: self.shape.eps,
                 hc_eps: self.cfg.stream_eps,
                 sinkhorn_iters: 1,
+                ..Default::default()
             },
-            norm,
-            out,
+            stream,
+        )?;
+        flow.post = 1 - flow.post;
+        ops_mhc::hc_collapse_norm_fp16(
+            &OnecatHcCollapseExpandDesc {
+                hidden_fp32: streams.as_typed_ptr::<f32>(),
+                pre_fp32: at(&s.pre, 0).as_typed_ptr::<f32>(),
+                norm_w_fp16: norm.as_ptr(),
+                out_fp16: out.as_mut_ptr(),
+                num_tokens: rows,
+                hidden_size: self.shape.hidden,
+                eps: self.shape.eps,
+                ..Default::default()
+            },
             stream,
         )
     }
@@ -163,19 +204,8 @@ impl Hy4Rank {
         let Some(norm) = flow.to_add.take() else {
             return Ok(());
         };
+        self.norm_out(norm, rows, stream)?;
         let s = &self.s;
-        ops_norm::rms_norm_fp16(
-            &OnecatRmsNormDesc {
-                input: s.out.as_ptr(),
-                weight: norm.as_ptr(),
-                output: s.normed.as_mut_ptr(),
-                num_tokens: rows,
-                hidden_size: self.shape.hidden,
-                eps: self.shape.eps,
-                ..Default::default()
-            },
-            stream,
-        )?;
         ops_mhc::hc_expand_fp32(
             &OnecatHcCollapseExpandDesc {
                 block_out: s.normed.as_ptr(),
@@ -184,6 +214,22 @@ impl Hy4Rank {
                 comb_fp32: at(&s.identity, 0).as_typed_ptr::<f32>(),
                 num_tokens: rows,
                 hidden_size: self.shape.hidden,
+                ..Default::default()
+            },
+            stream,
+        )
+    }
+
+    /// A block's output with the norm behind the block, into `s.normed`.
+    fn norm_out(&self, norm: DevicePtr, rows: i32, stream: OnecatStream) -> Result<()> {
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: self.s.out.as_ptr(),
+                weight: norm.as_ptr(),
+                output: self.s.normed.as_mut_ptr(),
+                num_tokens: rows,
+                hidden_size: self.shape.hidden,
+                eps: self.shape.eps,
                 ..Default::default()
             },
             stream,

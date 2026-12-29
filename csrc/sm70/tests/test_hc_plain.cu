@@ -57,6 +57,30 @@ int run(int rows, bool add, bool bench) {
   return !good;
 }
 
+// Long passes: the output added and the next weights worked out in one launch, and in two.
+int long_pass(int rows, bool bench) {
+  const auto x = noise(size_t(rows) * 4 * H, 0.f, 1.f, 1); const auto o = halves(noise(size_t(rows) * H, 0.1f, 0.7f, 2)), fn = halves(noise(24 * 4 * H, 0.f, 0.02f, 4)), iw = halves(noise(H, 0.5f, 0.2f, 5));
+  const auto post = noise(size_t(rows) * 4, 1.f, 0.4f, 6), base = noise(24, 0.f, 1.f, 7), scale = noise(3, 1.f, 0.3f, 8); std::vector<float> one(size_t(rows) * 16); for (size_t i = 0; i < one.size(); ++i) one[i] = i % 16 % 5 == 0;
+  const half *d_o = up(o), *d_fn = up(fn), *d_iw = up(iw); const float *d_post = up(post), *d_base = up(base), *d_scale = up(scale), *eye = up(one); std::vector<std::vector<float>> streams, weights; std::vector<std::vector<half>> inputs; double us[2];
+  for (int way : {0, 1}) {
+    float *d_x = up(x), *pre = up(std::vector<float>(size_t(rows) * 4)), *next = up(std::vector<float>(size_t(rows) * 4)), *comb = up(std::vector<float>(size_t(rows) * 16)), *ws = up(std::vector<float>(size_t(rows) * 160 + 200000)); half* to = up(o);
+    const auto go = [&] {
+      if (way == 0) {
+        OnecatHcCollapseExpandDesc e{}; e.block_out = d_o; e.hidden_inout_fp32 = d_x; e.post_fp32 = d_post; e.comb_fp32 = eye; e.num_tokens = rows; e.hidden_size = H; ST(onecat_hc_expand_fp32(&e, st));
+        OnecatHcMixesDesc m{}; m.hidden_fp32 = d_x; m.fn_weight_fp16 = d_fn; m.scale_fp32 = d_scale; m.base_fp32 = d_base; m.out_pre_fp32 = pre; m.out_post_fp32 = next; m.out_comb_fp32 = comb; m.ws_mixes_fp32 = ws; m.num_tokens = rows; m.hidden_size = H; m.norm_eps = EPS; m.hc_eps = HEPS; m.sinkhorn_iters = 1; ST(onecat_hc_mixes_collapse_norm_fp16(&m, d_iw, to, st));
+        return;
+      }
+      OnecatHcTransitionDesc t{}; t.prev_block_out = d_o; t.hidden_inout_fp32 = d_x; t.prev_post_fp32 = d_post; t.prev_comb_fp32 = eye; t.next_fn_weight_fp16 = d_fn; t.next_scale_fp32 = d_scale; t.next_base_fp32 = d_base; t.out_pre_fp32 = pre; t.out_post_fp32 = next; t.out_comb_fp32 = comb; t.ws_mixes_fp32 = ws; t.num_tokens = rows; t.hidden_size = H; t.norm_eps = EPS; t.hc_eps = HEPS; t.sinkhorn_iters = 1; ST(onecat_hc_expand_and_mixes_fp32(&t, st));
+      OnecatHcCollapseExpandDesc c{}; c.hidden_fp32 = d_x; c.pre_fp32 = pre; c.norm_w_fp16 = d_iw; c.out_fp16 = to; c.num_tokens = rows; c.hidden_size = H; c.eps = EPS; ST(onecat_hc_collapse_norm_fp16(&c, st));
+    };
+    go(); streams.push_back(down(d_x, x.size())); weights.push_back(down(next, size_t(rows) * 4)); inputs.push_back(down(to, size_t(rows) * H));
+    if (bench) { const cudaStream_t cs = onecat::detail::unwrap_stream(st); cudaEvent_t a, b; OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); OK(cudaEventRecord(a, cs)); for (int i = 0; i < 20; ++i) go(); OK(cudaEventRecord(b, cs)); OK(cudaEventSynchronize(b)); float ms; OK(cudaEventElapsedTime(&ms, a, b)); us[way] = ms * 50; }
+    for (void* p : {(void*)d_x, (void*)pre, (void*)next, (void*)comb, (void*)ws, (void*)to}) OK(cudaFree(p));
+  }
+  double wx = 0, wp = 0, wt = 0; for (size_t i = 0; i < streams[0].size(); ++i) wx = std::max(wx, double(std::fabs(streams[0][i] - streams[1][i]))); for (size_t i = 0; i < weights[0].size(); ++i) wp = std::max(wp, double(std::fabs(weights[0][i] - weights[1][i]))); for (size_t i = 0; i < inputs[0].size(); ++i) wt = std::max(wt, double(std::fabs(__half2float(inputs[0][i]) - __half2float(inputs[1][i]))));
+  const bool good = wx < 2e-5 && wp < 2e-3 && wt < 4e-3; std::printf("%s long pass of %d rows, one launch against two: streams differ by %.1e, weights %.1e, input %.1e\n", good ? "ok  " : "FAIL", rows, wx, wp, wt); if (bench) std::printf("rows %d: %.0f us with the output added in a launch of its own, %.0f us together\n", rows, us[0], us[1]); return !good;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,5 +89,6 @@ int main(int argc, char** argv) {
   for (int rows : {1, 2, 3, 8, 31}) fails += run(rows, true, bench);
   fails += run(5, false, false);
   if (bench) for (int rows : {64, 1024, 4096}) fails += run(rows, true, true);
+  for (int rows : {65, 508, 4096}) fails += long_pass(rows, bench);
   std::puts(fails ? "FAILED" : "PASSED"); return fails != 0;
 }
