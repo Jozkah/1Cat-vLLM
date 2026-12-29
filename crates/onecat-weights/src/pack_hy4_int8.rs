@@ -130,15 +130,23 @@ const MOST_JOINS: usize = 16;
 /// rotation to the width of the cache. This puts one matrix in the place of both: for every head the rows of
 /// the cache's width, then those with a rotation, first the first numbers of all pairs and then the second.
 fn join_queries(entries: Vec<PreparedShardedEntry>) -> Result<Vec<PreparedShardedEntry>> {
-    let (mut keys, mut others): (Vec<_>, Vec<_>) = entries
+    let (keys, mut others): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .partition(|e| e.name.ends_with(".w_uk.weight"));
-    let Some(k) = keys.pop() else {
-        return Ok(others);
-    };
-    let name = k.name.replace(".w_uk.", ".q_b_proj.");
-    let at = others.iter().position(|e| e.name == name);
-    let q = others.remove(at.with_context(|| format!("no '{name}'"))?);
+    for k in keys {
+        let name = k.name.replace(".w_uk.", ".q_b_proj.");
+        let at = others.iter().position(|e| e.name == name);
+        let q = others.remove(at.with_context(|| format!("no '{name}'"))?);
+        others.push(join_layer(&name, k, q)?);
+    }
+    Ok(others)
+}
+
+fn join_layer(
+    name: &str,
+    k: PreparedShardedEntry,
+    q: PreparedShardedEntry,
+) -> Result<PreparedShardedEntry> {
     let ([heads, latent, nope], [rows, cols]) = (&k.shape[..], &q.shape[..]) else {
         bail!("'{name}' has shape {:?} for keys of {:?}", q.shape, k.shape);
     };
@@ -206,12 +214,8 @@ fn join_queries(entries: Vec<PreparedShardedEntry>) -> Result<Vec<PreparedSharde
         })
         .collect();
     let shape = vec![heads * (latent + rope), cols];
-    others.push(sharded(
-        name.replace(".q_b_proj.", ".q_whole."),
-        shape,
-        per_rank,
-    ));
-    Ok(others)
+    let name = name.replace(".q_b_proj.", ".q_whole.");
+    Ok(sharded(name, shape, per_rank))
 }
 
 #[cfg(test)]
@@ -229,37 +233,45 @@ mod tests {
         };
         let k = |i: usize| (i % 7) as f32 - 3.0;
         let q = |i: usize| (i % 5) as f32 * 0.5 - 1.0;
-        let entries = vec![
+        // Layer `b` has twice the weights of layer `a` in the first of its matrices.
+        let keys = |name: &str, by: f32| {
+            let k = |i: usize| by * k(i);
+            let numbers = bytes(heads * latent * nope, &k);
+            sharded(name.into(), vec![heads, latent, nope], vec![numbers])
+        };
+        let queries = |name: &str| {
+            let numbers = bytes(heads * (nope + rope) * cols, &q);
             sharded(
-                "a.w_uk.weight".into(),
-                vec![heads, latent, nope],
-                vec![bytes(heads * latent * nope, &k)],
-            ),
-            sharded("a.other".into(), vec![1], vec![vec![0, 0]]),
-            sharded(
-                "a.q_b_proj.weight".into(),
+                name.into(),
                 vec![heads * (nope + rope), cols],
-                vec![bytes(heads * (nope + rope) * cols, &q)],
-            ),
+                vec![numbers],
+            )
+        };
+        let entries = vec![
+            keys("a.w_uk.weight", 1.0),
+            sharded("a.other".into(), vec![1], vec![vec![0, 0]]),
+            queries("a.q_b_proj.weight"),
+            queries("b.q_b_proj.weight"),
+            keys("b.w_uk.weight", 2.0),
         ];
         let out = join_queries(entries).unwrap();
         assert_eq!(
             out.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-            ["a.other", "a.q_whole.weight"]
+            ["a.other", "a.q_whole.weight", "b.q_whole.weight"]
         );
-        assert_eq!(out[1].shape, [20, 3]);
-        let got: Vec<f32> = out[1].per_rank[0]
-            .chunks_exact(2)
-            .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-            .collect();
-        for h in 0..heads {
+        for (h, layer) in (0..heads).flat_map(|h| [(h, 1), (h, 2)]) {
+            assert_eq!(out[layer].shape, [20, 3]);
+            let got: Vec<f32> = out[layer].per_rank[0]
+                .chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
             let row_of_q = |r: usize, c: usize| q(((h * (nope + rope) + r) * cols) + c);
             for c in 0..cols {
                 for l in 0..latent {
                     let want: f32 = (0..nope)
                         .map(|d| k((h * latent + l) * nope + d) * row_of_q(d, c))
                         .sum();
-                    assert_eq!(got[(h * 10 + l) * cols + c], want);
+                    assert_eq!(got[(h * 10 + l) * cols + c], layer as f32 * want);
                 }
                 for (i, from) in [(0, 0), (1, 2), (2, 1), (3, 3)] {
                     assert_eq!(
