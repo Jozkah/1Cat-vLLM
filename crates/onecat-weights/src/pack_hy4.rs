@@ -505,8 +505,10 @@ fn rep_fp32(name: String, shape: Vec<usize>, v: &[f32]) -> PreparedRepEntry {
     }
 }
 
+const DRAFT_HEAD: &str = "draft.head.weight";
+
 /// The large matrices outside of the experts. The router stays as it is: it decides which experts run.
-const DENSE: [&str; 14] = [
+const DENSE: [&str; 15] = [
     ".self_attn.q_a_proj.weight",
     ".self_attn.kv_a_proj_with_mqa.weight",
     ".self_attn.q_b_proj.weight",
@@ -518,6 +520,7 @@ const DENSE: [&str; 14] = [
     ".gate_up_proj.weight",
     ".down_proj.weight",
     ".ngram.kv.weight",
+    DRAFT_HEAD,
     "draft.fuse.proj.weight",
     "draft.correct.hidden.weight",
     "draft.correct.token.weight",
@@ -732,6 +735,14 @@ pub fn pack_hy4(model_dir: &Path, out_dir: &Path, opts: &Hy4PackOptions) -> Resu
         src.by_rows("lm_head.weight", "lm_head.weight".into())?,
     ];
     write_sharded_entries_parallel(&mut writers, &ends, false)?;
+    if draft > 0 {
+        // The drafter's words come from a copy in fewer bits: the check that follows reads the whole ones.
+        let [_, mut head] = ends;
+        head.name = DRAFT_HEAD.into();
+        if goes_in_int8(opts.dense_bits, &head.name, &head.shape) {
+            emit_sharded(&mut writers, vec![head], opts.dense_bits)?;
+        }
+    }
     for l in 0..cfg.num_hidden_layers {
         emit_sharded(&mut writers, src.sharded(l)?, opts.dense_bits)?;
         if l >= cfg.hy4.dense_layers {

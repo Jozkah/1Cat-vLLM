@@ -639,6 +639,8 @@ pub struct PooledIndexQueries {
     pub pool: i32,
     pub max_position: i32,
     pub weight_scale: f32,
+    /// A row with at most so many pools before its own reads them all, and none is scored for it.
+    pub picks: i32,
 }
 
 /// Prepares the queries of a pooled index for [`attn_mla_index_score_int8_dcp`].
@@ -656,6 +658,7 @@ pub fn attn_pooled_index_queries(x: &PooledIndexQueries, stream: OnecatStream) -
             x.pool,
             x.max_position,
             x.weight_scale,
+            x.picks,
             stream,
         )
     })?;

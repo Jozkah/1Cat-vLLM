@@ -631,17 +631,19 @@ OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* de
 
 // What onecat_attn_mla_index_score_int8_dcp needs to give the same scores in a long pass: the queries
 // [num_rows, heads, dim] rotated in place, their weights scaled in FP32, and as the positions the last
-// token before each row's own pool.
+// token before each row's own pool. A row with at most `picks` pools before its own gets -1, nothing to
+// score: onecat_attn_pooled_index_select gives it all of them.
 OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* weights_fp16,
                                               float* out_weights_fp32, int32_t* out_last_visible,
                                               const float* cos_sin_cache, const int32_t* positions,
                                               int32_t num_rows, int32_t heads, int32_t pool,
                                               int32_t max_position, float weight_scale,
-                                              OnecatStream stream);
+                                              int32_t picks, OnecatStream stream);
 
 // `pairs` [shards, num_rows, per_shard] from onecat_attn_mla_index_topk_local of every rank. Writes
 // the tokens of the best topk / pool - 1 pools and those of the row's own pool up to the row itself,
-// ascending, -1 behind them: [num_rows, topk].
+// ascending, -1 behind them: [num_rows, topk]. A row with no more pools than that gets all its tokens,
+// whatever the pairs say.
 OnecatStatus onecat_attn_pooled_index_select(const uint64_t* pairs, const int32_t* positions,
                                              int32_t* out_tokens, int32_t num_rows, int32_t shards,
                                              int32_t per_shard, int32_t pool, int32_t topk,

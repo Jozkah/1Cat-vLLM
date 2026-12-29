@@ -222,46 +222,78 @@ __device__ __forceinline__ void write_topk_scores_epilogue(
   }
 }
 
+constexpr int kMostTopK = 32;
+
+template <int kPerThread>
+struct TopkShared {
+  uint64_t keys[kPerThread][256];
+  uint64_t best[8][kMostTopK];  // Each warp's own best ones, in order.
+  int32_t ids[kMostTopK];
+};
+
+// The Top-K of a row by counting, for a key's place is the number of keys above it: first among the 64
+// or so of its warp, then, for each warp's best, among the best of the other warps. Every key holds its
+// expert's number, so no two are the same.
 template <int kPerThread>
 __device__ __forceinline__ void run_topk_from_row(
     const float* logits_row, const float* router_biases, int32_t* ids_row,
     float* weights_row, int num_experts, int top_k, float routed_scale,
-    bool bias_on_logits, uint64_t (*s_warp_max)[8], int32_t* s_topk_ids,
-    int tid) {
+    bool bias_on_logits, TopkShared<kPerThread>& s, int tid) {
+  const int warp = tid >> 5, lane = tid & 31;
   const bool has_bias = (router_biases != nullptr);
-  auto load_packed = [&](int e) -> uint64_t {
-    if (e >= num_experts) return 0ull;
-    const float b = has_bias ? __ldg(router_biases + e) : 0.0f;
-    return pack_router_key_id(logits_row[e], b, bias_on_logits, e);
-  };
-  uint64_t p0 = load_packed(tid);
-  uint64_t p1 = (kPerThread >= 2) ? load_packed(tid + 256) : 0ull;
-  uint64_t p2 = (kPerThread >= 4) ? load_packed(tid + 512) : 0ull;
-  uint64_t p3 = (kPerThread >= 4) ? load_packed(tid + 768) : 0ull;
+  uint64_t mine[kPerThread];
+#pragma unroll
+  for (int p = 0; p < kPerThread; ++p) {
+    const int e = tid + p * 256;
+    mine[p] = 0ull;
+    if (e < num_experts) {
+      const float b = has_bias ? __ldg(router_biases + e) : 0.0f;
+      mine[p] = pack_router_key_id(logits_row[e], b, bias_on_logits, e);
+    }
+    s.keys[p][tid] = mine[p];
+  }
+  s.best[warp][lane] = 0ull;
+  if (lane == warp) {  // Stays where a row has fewer experts than are asked for.
+#pragma unroll
+    for (int k = 0; k < 4; ++k) s.ids[warp * 4 + k] = -1;
+  }
+  __syncthreads();
 
-  for (int k = 0; k < top_k; ++k) {
-    uint64_t local_best = p0;
-    if constexpr (kPerThread >= 2) {
-      if (p1 > local_best) local_best = p1;
-    }
-    if constexpr (kPerThread >= 4) {
-      if (p2 > local_best) local_best = p2;
-      if (p3 > local_best) local_best = p3;
-    }
-    const uint64_t gbest =
-        select_block_max_u64_8w(local_best, s_warp_max, s_topk_ids, k);
-    if (p0 == gbest) p0 = 0ull;
-    if constexpr (kPerThread >= 2) {
-      if (p1 == gbest) p1 = 0ull;
-    }
-    if constexpr (kPerThread >= 4) {
-      if (p2 == gbest) p2 = 0ull;
-      if (p3 == gbest) p3 = 0ull;
+  int above[kPerThread] = {};
+#pragma unroll
+  for (int p = 0; p < kPerThread; ++p) {
+    for (int i = 0; i < 32; ++i) {
+      const uint64_t other = s.keys[p][warp * 32 + i];
+#pragma unroll
+      for (int q = 0; q < kPerThread; ++q) above[q] += other > mine[q] ? 1 : 0;
     }
   }
+#pragma unroll
+  for (int p = 0; p < kPerThread; ++p) {
+    if (mine[p] != 0ull && above[p] < top_k) s.best[warp][above[p]] = mine[p];
+  }
+  __syncthreads();
+
+  const uint64_t key = s.best[warp][lane];
+  if (key != 0ull) {
+    int place = lane;
+    for (int w = 0; w < 8 && place < top_k; ++w) {
+      if (w == warp) continue;
+      int n = 0;  // Keys of warp w above this one: its list goes down.
+#pragma unroll
+      for (int step = 16; step > 0; step >>= 1) {
+        if (s.best[w][n + step - 1] > key) n += step;
+      }
+      if (n == kMostTopK - 1 && s.best[w][n] > key) ++n;
+      place += n;
+    }
+    if (place < top_k) s.ids[place] = unpack_router_id(key);
+  }
+  __syncthreads();
+
   if (tid < 32) {
     __syncwarp();
-    const int32_t eid = (tid < top_k) ? s_topk_ids[tid] : 0;
+    const int32_t eid = (tid < top_k) ? s.ids[tid] : 0;
     const float lg = (tid < top_k) ? logits_row[eid] : 0.0f;
     write_topk_scores_epilogue(eid, lg, ids_row, weights_row, top_k,
                                routed_scale, tid);
@@ -656,8 +688,7 @@ struct MoeRouterArgs {
 template <int kPerThread>
 __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_fast_kernel(
     MoeRouterArgs args) {
-  __shared__ uint64_t s_warp_max[2][8];
-  __shared__ int32_t s_topk_ids[32];
+  __shared__ TopkShared<kPerThread> s_topk;
   const int tid = static_cast<int>(threadIdx.x);
 
   for (int tok = blockIdx.x; tok < args.num_tokens; tok += gridDim.x) {
@@ -667,7 +698,7 @@ __global__ __launch_bounds__(256, 2) void moe_sigmoid_bias_topk_fast_kernel(
         args.out_topk_ids + static_cast<size_t>(tok) * args.top_k,
         args.out_topk_weights + static_cast<size_t>(tok) * args.top_k,
         args.num_experts, args.top_k, args.routed_scale, args.bias_on_logits,
-        s_warp_max, s_topk_ids, tid);
+        s_topk, tid);
     __syncthreads();
   }
 }
@@ -935,8 +966,7 @@ __global__ __launch_bounds__(256, 2) void moe_gate_fused_single_cta_kernel(
     MoeRouterArgs args) {
   __shared__ uint4 s_hidden_u4[512];
   __shared__ float s_logits[1024];
-  __shared__ uint64_t s_warp_max[2][8];
-  __shared__ int32_t s_topk_ids[32];
+  __shared__ TopkShared<kPerThread> s_topk;
 
   half* s_hidden = reinterpret_cast<half*>(s_hidden_u4);
   const int tid = static_cast<int>(threadIdx.x);
@@ -972,7 +1002,7 @@ __global__ __launch_bounds__(256, 2) void moe_gate_fused_single_cta_kernel(
         args.out_topk_ids + static_cast<size_t>(tok) * args.top_k,
         args.out_topk_weights + static_cast<size_t>(tok) * args.top_k,
         args.num_experts, args.top_k, args.routed_scale, args.bias_on_logits,
-        s_warp_max, s_topk_ids, tid);
+        s_topk, tid);
     __syncthreads();
   }
 }

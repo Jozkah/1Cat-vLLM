@@ -107,7 +107,7 @@ void correctness() {
   std::vector<Buf<half>*> tk; std::vector<Buf<int8_t>*> pk; std::vector<Buf<float>*> ps;
   for (int r = 0; r < R; ++r) { tk.push_back(new Buf<half>(size_t(VB / R) * B * D)); pk.push_back(new Buf<int8_t>(size_t(VB / R) * (B / P) * D)); ps.push_back(new Buf<float>(size_t(VB / R) * (B / P) * 2)); }
   std::vector<int> now(S, 0);
-  double worst_tok = 0, worst_pool = 0, worst_score = 0, worst_long = 0; long hidden_seen = 0; long bad_sel = 0, bad_recent = 0, bad_owned = 0, cut_rows = 0;
+  double worst_tok = 0, worst_pool = 0, worst_score = 0, worst_long = 0; long hidden_seen = 0; long bad_sel = 0, bad_few = 0, bad_recent = 0, bad_owned = 0, cut_rows = 0;
   for (size_t step = 0; step < steps.size(); ++step) {
     const auto& rows = steps[step]; const int M = int(rows.size());
     std::vector<int> t2s(M), pos(M); for (int i = 0; i < M; ++i) { t2s[i] = rows[i].seq; pos[i] = rows[i].pos; if (rows[i].seq >= 0) now[rows[i].seq] = rows[i].pos + 1; }
@@ -134,9 +134,15 @@ void correctness() {
       t.page_size_comp = B / P; t.ratio = P; t.elem_group_size = 1; t.topk = EACH;
       ST(onecat_attn_mla_index_topk_local(&t, st));
       scores[r] = sc.get();
+      if (r == 0) { // Rows that read all of their pools have none to score.
+        Buf<half> q3(q); Buf<float> w3(size_t(M) * H); Buf<int> all3(M); const auto some = last.get();
+        ST(onecat_attn_pooled_index_queries(q3.p, d_w.p, w3.p, all3.p, cs.p, d_pos.p, M, H, P, POS, WS, K / P - 1, st));
+        const auto few = all3.get();
+        for (int i = 0; i < M; ++i) bad_few += few[i] != (rows[i].pos / P <= K / P - 1 ? -1 : some[i]);
+      }
       { // The scorer for long passes, on the lists that are there already.
         Buf<half> q2(q), sc2(size_t(M) * stride); Buf<float> w2(size_t(M) * H); Buf<int> last2(M);
-        ST(onecat_attn_pooled_index_queries(q2.p, d_w.p, w2.p, last2.p, cs.p, d_pos.p, M, H, P, POS, WS, st));
+        ST(onecat_attn_pooled_index_queries(q2.p, d_w.p, w2.p, last2.p, cs.p, d_pos.p, M, H, P, POS, WS, 0, st));
         OnecatMlaIndexInt8Desc l{}; l.q_idx_fp16 = q2.p; l.k_idx_cache_i8 = pk[r]->p; l.k_idx_scales_fp32 = ps[r]->p; l.q_weights_fp32 = w2.p; l.block_table = bt.p; l.token_to_seq = d_t2s.p; l.positions = last2.p; l.out_scores_fp16 = sc2.p; l.out_owned_lb = olb.p; l.out_owned_counts = oc.p;
         l.num_seqs = S; l.num_rows = M; l.idx_heads = H; l.page_size_comp = B / P; l.max_blocks_per_seq = LB; l.max_owned_blocks = LB; l.ratio = P; l.max_comp_len = LB * (B / P); l.score_stride = stride; l.dcp_size = R; l.dcp_rank = r; l.virtual_dummy_block = VB - 1; l.phys_dummy_block = VB / R - 1; l.q_is_ag_layout = 0x10;
         ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); const auto other = sc2.get(); const auto lists = olb.get(), counts = oc.get();
@@ -190,6 +196,7 @@ void correctness() {
   check(worst_long < 4e-2 && hidden_seen == 0, "scores of the scorer for long passes against them", worst_long);
   check(bad_owned == 0, "lists of owned blocks", double(bad_owned));
   check(bad_sel == 0 && cut_rows > 800, "selected tokens, wrong rows", double(bad_sel));
+  check(bad_few == 0, "rows that read all of their pools, wrong last positions", double(bad_few));
   check(bad_recent == 0, "last positions, wrong entries", double(bad_recent));
   for (int r = 0; r < R; ++r) { delete tk[r]; delete pk[r]; delete ps[r]; }
 }
@@ -214,7 +221,7 @@ void bench(int rows, int ctx) {
       if (part == 0) ST(onecat_attn_pooled_index_keys(&k, st));
       if (part == 1) ST(onecat_attn_pooled_index_score(&s, st));
       if (part == 2) ST(onecat_attn_mla_index_topk_local(&t, st));
-      if (part == 4) { ST(onecat_attn_pooled_index_queries(q.p, hw.p, w2.p, last.p, cs.p, d_pos.p, rows, H, P, POS, WS, st)); ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); }
+      if (part == 4) { ST(onecat_attn_pooled_index_queries(q.p, hw.p, w2.p, last.p, cs.p, d_pos.p, rows, H, P, POS, WS, 0, st)); ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); }
       if (part == 3) ST(onecat_attn_pooled_index_select(pairs.p, d_pos.p, out.p, rows, R, EACH, P, K, st)); };
     const int n = rows > 256 ? 10 : 100; go(); go(); cudaEvent_t a, b; OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); OK(cudaEventRecord(a, c)); for (int i = 0; i < n; ++i) go(); OK(cudaEventRecord(b, c)); OK(cudaEventSynchronize(b)); float ms; OK(cudaEventElapsedTime(&ms, a, b)); us[part] = ms * 1e3 / n; cudaEventDestroy(a); cudaEventDestroy(b); }
   std::printf("rows %4d, context %6d: us keys %.1f, scores %.1f, local top %.1f, choice %.1f; scores of the scorer for long passes %.1f\n", rows, ctx, us[0], us[1], us[2], us[3], us[4]); std::fflush(stdout);

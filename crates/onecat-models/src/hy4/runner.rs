@@ -106,7 +106,8 @@ impl Hy4Rank {
             (window, window),
             stream,
         )?;
-        let (mut flow, mut lists_done) = (Flow::default(), false);
+        let mut flow = Flow::new(comm);
+        let mut lists_done = false;
         for (l, (layer, cache)) in self.layers.iter().zip(&self.caches).enumerate() {
             if let Some(ngram) = &layer.ngram {
                 self.settle(&mut flow, rows, stream)?;
@@ -118,7 +119,7 @@ impl Hy4Rank {
                 lists_done = true;
                 self.keep_picks(l, rows, logit_token_indices, stream)?;
             }
-            self.run_ffn(sess, comm, &mut flow, layer, rows, stream)?;
+            self.run_ffn(sess, &mut flow, layer, rows, stream)?;
         }
         self.head(sess, &mut flow, rows, logit_token_indices, stream)
     }

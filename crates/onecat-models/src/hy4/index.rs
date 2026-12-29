@@ -94,6 +94,7 @@ impl Hy4Rank {
                     pool,
                     max_position: shape.max_position,
                     weight_scale,
+                    picks: TOPK / pool - 1,
                 },
                 stream,
             )?;
@@ -148,12 +149,14 @@ impl Hy4Rank {
                 stream,
             )?;
             let pairs: DevicePtr = if shape.dcp > 1 {
+                // A pair is a pool's number and a score's 16 bits: no word of it has all bits set, which is
+                // what the quick exchange of FP32 takes for one that has not come yet.
                 ops_comm::all_gather(
                     require_comm(comm, "Hy4 index pairs")?,
                     at(&s.pairs, 0),
                     at_mut(&s.all_pairs, 0),
-                    rows * POOLS as usize * 8,
-                    OnecatDtype::ONECAT_DTYPE_UINT8,
+                    rows * POOLS as usize * 2,
+                    OnecatDtype::ONECAT_DTYPE_FP32,
                     stream,
                 )?;
                 at(&s.all_pairs, 0)

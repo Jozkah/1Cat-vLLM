@@ -50,7 +50,8 @@ constexpr int kSmemArchY = static_cast<int>(
 // +128-half padding breaks exact 64 KiB L2 cache set aliasing in Stage 3.
 constexpr size_t kSplitSlotStrideH = 64u * 512u + 128u;
 
-template <bool HasWin, bool HasCur>
+// H: the heads of a rank, 16 or 8. A block has 32 of all ranks' heads.
+template <bool HasWin, bool HasCur, int H = 16>
 __global__ __launch_bounds__(512, 1) void mla576_archy_hmma_kernel(
     const __half* __restrict__ q_ag_fp16,
     const __half* __restrict__ win_ring_fp16,
@@ -63,7 +64,7 @@ __global__ __launch_bounds__(512, 1) void mla576_archy_hmma_kernel(
     float* __restrict__ split_lse_fp32,
     int32_t num_tokens, int32_t win_ring_len, int32_t dcp_rank,
     float softmax_scale, int32_t num_splits) {
-  constexpr int H = 16, H2 = 32, H4 = 64, D = 512, R = 64, QDIM = 576, KC = 32;
+  constexpr int H2 = 32, H4 = 64, D = 512, R = 64, QDIM = 576, KC = 32;
   constexpr int NT = 512, QKLD = 36, PLD = 40, QK_STRIDE = H2 * QKLD + 16;
 
   extern __shared__ __align__(128) unsigned char dsm[];
@@ -124,7 +125,7 @@ __global__ __launch_bounds__(512, 1) void mla576_archy_hmma_kernel(
     const int gh = h_base + wm * 8 + in_quad;
     const __half* qp =
         q_ag_fp16 +
-        (((size_t)(gh >> 4) * num_tokens + tok) * H + (gh & 15)) * QDIM;
+        (((size_t)(gh / H) * num_tokens + tok) * H + gh % H) * QDIM;
 #pragma unroll
     for (int di = 0; di < 8; ++di) {
       q_reg[di] = __ldg(reinterpret_cast<const uint4*>(qp + d_base + di * 8));
@@ -524,7 +525,7 @@ __global__ __launch_bounds__(512, 1) void mla576_archy_hmma_kernel(
 // STAGE 3: 80-CTA Strided SplitK-Reduce (4x MLP) + Concurrent 3-Peer LL Combine
 //   - 0 bytes stack frame, 0 bytes spill, <= 64 regs
 // ============================================================================
-template <int kMaxHeadsPerRound>
+template <int kMaxHeadsPerRound, int H = 16>
 __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel(
     const P2PDevTable* __restrict__ tbl, int self,
     const __half* __restrict__ split_o_fp16,
@@ -537,7 +538,7 @@ __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel
     int32_t group2_layout, int32_t out_group_stride_tokens,
     int32_t out_token_offset) {
   static_assert(kMaxHeadsPerRound >= 1 && kMaxHeadsPerRound <= 4);
-  constexpr int H = 16, H4 = 64, D = 512;
+  constexpr int H4 = 64, D = 512;
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
   constexpr size_t kHeadStrideU4 = kLlArBlockStrideU4;
 
@@ -575,9 +576,9 @@ __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel
       const int sl = sub & 7;
       const int32_t th = q_id + (kh_base + kh) * n_ctas;
       const bool active = (kh < kMaxHeadsPerRound && th < total_th);
-      const int32_t tok = active ? (th >> 4) : 0;
-      const int32_t hl = active ? (th & 15) : 0;
-      const int h = (g << 4) | hl;
+      const int32_t tok = active ? th / H : 0;
+      const int32_t hl = active ? th % H : 0;
+      const int h = g * H + hl;
       const size_t base_s = static_cast<size_t>(tok) * num_splits;
 
       float lv0 = -1e30f, lv1 = -1e30f;
@@ -628,9 +629,9 @@ __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel
     for (int kh = 0; kh < kMaxHeadsPerRound; ++kh) {
       const int32_t th = q_id + (kh_base + kh) * n_ctas;
       if (th >= total_th) continue;
-      const int32_t tok = th >> 4;
-      const int32_t hl = th & 15;
-      const int h = (g << 4) | hl;
+      const int32_t tok = th / H;
+      const int32_t hl = th % H;
+      const int h = g * H + hl;
       const size_t base_s = static_cast<size_t>(tok) * num_splits;
       const __half* o_base =
           split_o_fp16 + base_s * kSplitSlotStrideH + h * D + d;
@@ -702,7 +703,7 @@ __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel
       const float l2 = __shfl_sync(0xFFFFFFFFu, my_lse, 2);
       const float l3 = __shfl_sync(0xFFFFFFFFu, my_lse, 3);
       if (sub == 0) {
-        const int32_t hl = (q_id + (kh_base + kh) * n_ctas) & 15;
+        const int32_t hl = (q_id + (kh_base + kh) * n_ctas) % H;
         const float sink =
             (attn_sink_fp32 != nullptr) ? __ldg(attn_sink_fp32 + hl) : -1e30f;
         float g_max = sink;
@@ -776,8 +777,8 @@ __global__ __launch_bounds__(256, 3) void mla576_splitk_reduce_ll_combine_kernel
       c0 *= pinv; c1 *= pinv; c2 *= pinv; c3 *= pinv;
       c4 *= pinv; c5 *= pinv; c6 *= pinv; c7 *= pinv;
 
-      const int32_t tok = th >> 4;
-      const int32_t hl = th & 15;
+      const int32_t tok = th / H;
+      const int32_t hl = th % H;
       if (__builtin_expect(cos_sin_cache != nullptr && positions != nullptr &&
                                d >= D - 64,
                            0)) {
@@ -941,9 +942,9 @@ inline OnecatStatus ensure_archy_smem(int dev_id) {
   return ONECAT_OK;
 }
 
-inline int32_t choose_num_splits(int32_t num_tokens, size_t rem_ws_bytes) {
+inline int32_t choose_num_splits(int32_t num_tokens, int32_t blocks_a_token, size_t rem_ws_bytes) {
   if (rem_ws_bytes == 0 || num_tokens <= 0) return 1;
-  int32_t desired = std::max(1, std::min(16, 80 / (2 * num_tokens)));
+  int32_t desired = std::max(1, std::min(16, 80 / (blocks_a_token * num_tokens)));
   while (desired > 1) {
     const size_t total_slots = static_cast<size_t>(num_tokens) * desired;
     const size_t lse_bytes =
@@ -972,9 +973,10 @@ inline OnecatStatus launch_m576_s1_s2(
     onecat::detail::set_last_error("mla_dcp_latent576_p2p: invalid KV/window args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const int32_t n_u4 = M * 16 * 576 / 8;
+  const int32_t H = desc->local_q_heads;
+  const int32_t n_u4 = M * H * 576 / 8;
   const size_t q_ag_bytes =
-      ((static_cast<size_t>(4) * M * 16u * 576u * sizeof(__half) + 255u) & ~size_t(255u));
+      ((static_cast<size_t>(4) * M * H * 576u * sizeof(__half) + 255u) & ~size_t(255u));
   const size_t pre_bytes =
       ((static_cast<size_t>(M) * sizeof(Mla576PreCompact) + 255u) & ~size_t(255u));
   if (desc->workspace == nullptr || q_ag_bytes + pre_bytes >= desc->workspace_bytes) {
@@ -985,7 +987,7 @@ inline OnecatStatus launch_m576_s1_s2(
   if (st != ONECAT_OK) return st;
 
   const size_t rem_ws = desc->workspace_bytes - q_ag_bytes - pre_bytes;
-  const int32_t num_splits = choose_num_splits(M, rem_ws);
+  const int32_t num_splits = choose_num_splits(M, H / 8, rem_ws);
   const size_t total_slots = static_cast<size_t>(M) * num_splits;
   const size_t lse_bytes = ((total_slots * 64u * sizeof(float) + 255u) & ~size_t(255u));
   const size_t o_bytes = total_slots * kSplitSlotStrideH * sizeof(__half);
@@ -1022,7 +1024,7 @@ inline OnecatStatus launch_m576_s1_s2(
         has_sparse, has_win);
   } else {
     st = p2p_all_gather(comm, desc->q_fp16, q_ag,
-                        static_cast<size_t>(M) * 16u * 576u, ONECAT_DTYPE_FP16, stream);
+                        static_cast<size_t>(M) * H * 576u, ONECAT_DTYPE_FP16, stream);
     if (st != ONECAT_OK) return st;
     mla576_q_ag_precompact_kernel<<<M, 256, 0, cu_stream>>>(
         tbl, desc->dcp_rank, nullptr, nullptr, 0, 0,
@@ -1036,7 +1038,8 @@ inline OnecatStatus launch_m576_s1_s2(
   st = onecat::detail::check_cuda(cudaGetLastError(), "mla576_stage1");
   if (st != ONECAT_OK) return st;
 
-  const dim3 grid2(static_cast<unsigned int>(M), 2u, static_cast<unsigned int>(num_splits));
+  const dim3 grid2(static_cast<unsigned int>(M), static_cast<unsigned int>(H / 8),
+                   static_cast<unsigned int>(num_splits));
   if (has_win) {
     if (desc->kv_cur_fp16 != nullptr) {
       mla576_archy_hmma_kernel<true, true><<<grid2, 512, kSmemArchY, cu_stream>>>(
@@ -1053,7 +1056,9 @@ inline OnecatStatus launch_m576_s1_s2(
           split_lse, M, desc->win_ring_len, desc->dcp_rank, desc->softmax_scale, num_splits);
     }
   } else {
-    mla576_archy_hmma_kernel<false, false><<<grid2, 512, kSmemArchY, cu_stream>>>(
+    const auto kernel = H == 8 ? mla576_archy_hmma_kernel<false, false, 8>
+                               : mla576_archy_hmma_kernel<false, false>;
+    kernel<<<grid2, 512, kSmemArchY, cu_stream>>>(
         q_ag, nullptr, nullptr,
         static_cast<const int8_t*>(desc->c_kv_cache_i8), desc->c_kv_scales_fp32,
         static_cast<const __half*>(desc->k_rope_cache_fp16), pre_buf, split_o,
@@ -1098,16 +1103,19 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
     onecat::detail::set_last_error("onecat_attn_mla_dcp_latent576_ll_fused: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // Eight heads: without a window, and with the heads in order.
+  const bool eight = desc->local_q_heads == 8 && desc->win_ring_fp16 == nullptr &&
+                     combine_desc->group2_layout == 0;
   if (desc->num_tokens > 20 || desc->dcp_size != 4 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= 4 || desc->dcp_rank != comm->rank ||
-      desc->local_q_heads != 16 || combine_desc->num_q_heads != 16 ||
+      (desc->local_q_heads != 16 && !eight) || combine_desc->num_q_heads != desc->local_q_heads ||
       combine_desc->head_dim != 512 || combine_desc->num_shards != 4 ||
       combine_desc->num_tokens != desc->num_tokens ||
       comm->p2p_group == nullptr || !comm->has_nvlink_p2p ||
       comm->p2p_group->world_size != 4 ||
       comm->p2p_group->dev_tables[desc->dcp_rank] == nullptr) {
     onecat::detail::set_last_error(
-        "onecat_attn_mla_dcp_latent576_ll_fused: requires DCP4 LL P2P, M<=20, H=16, D=512");
+        "onecat_attn_mla_dcp_latent576_ll_fused: requires DCP4 LL P2P, M<=20, H=16 (or 8 without a window), D=512");
     return ONECAT_ERR_UNSUPPORTED;
   }
 
@@ -1118,7 +1126,7 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
   if (st != ONECAT_OK) return st;
 
   const int32_t M = desc->num_tokens;
-  const int32_t total_th = M * 16;
+  const int32_t total_th = M * desc->local_q_heads;
   const int32_t n_ctas = std::min(80, total_th);
   const int32_t max_h_cta = (total_th + n_ctas - 1) / n_ctas;
   const int32_t grp_stride =
@@ -1127,11 +1135,14 @@ OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
   const P2PDevTable* tbl = comm->p2p_group->dev_tables[desc->dcp_rank];
   auto* out_fp16 = static_cast<__half*>(combine_desc->out_fp16);
 
-  #define LAUNCH_S3(K) mla576_splitk_reduce_ll_combine_kernel<K><<<n_ctas, 256, 0, cu_stream>>>(tbl, desc->dcp_rank, split_o, split_lse, combine_desc->attn_sink_fp32, combine_desc->cos_sin_cache, combine_desc->positions, out_fp16, M, num_splits, combine_desc->max_position, combine_desc->group2_layout, grp_stride, combine_desc->out_token_offset)
-  if (max_h_cta == 1) { LAUNCH_S3(1); }
-  else if (max_h_cta == 2) { LAUNCH_S3(2); }
-  else if (max_h_cta == 3) { LAUNCH_S3(3); }
-  else { LAUNCH_S3(4); }
+  #define LAUNCH_S3(K, H) mla576_splitk_reduce_ll_combine_kernel<K, H><<<n_ctas, 256, 0, cu_stream>>>(tbl, desc->dcp_rank, split_o, split_lse, combine_desc->attn_sink_fp32, combine_desc->cos_sin_cache, combine_desc->positions, out_fp16, M, num_splits, combine_desc->max_position, combine_desc->group2_layout, grp_stride, combine_desc->out_token_offset)
+  if (eight) {  // At most 160 heads.
+    if (max_h_cta == 1) { LAUNCH_S3(1, 8); }
+    else { LAUNCH_S3(2, 8); }
+  } else if (max_h_cta == 1) { LAUNCH_S3(1, 16); }
+  else if (max_h_cta == 2) { LAUNCH_S3(2, 16); }
+  else if (max_h_cta == 3) { LAUNCH_S3(3, 16); }
+  else { LAUNCH_S3(4, 16); }
   #undef LAUNCH_S3
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_dcp_latent576_ll_fused(stage3)");

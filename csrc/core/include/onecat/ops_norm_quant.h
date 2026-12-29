@@ -390,6 +390,12 @@ typedef struct OnecatHcPlainStepDesc {
 
 OnecatStatus onecat_hc_plain_step_fp16(const OnecatHcPlainStepDesc* desc, OnecatStream stream);
 
+// The same with block_out in parts, one on each of four ranks that call it together: their sum, as
+// onecat_comm_all_reduce makes it, is written to block_out. ONECAT_ERR_UNSUPPORTED, with nothing done, for
+// more than 8 tokens or without NVLink between all ranks.
+OnecatStatus onecat_hc_plain_meet_step_fp16(OnecatComm comm, const OnecatHcPlainStepDesc* desc,
+                                            OnecatStream stream);
+
 // Rows of a table in BF16, `heads` a token: each divided by its RMS (eps 2^-23) and scaled by its
 // head's weights. `valid` [num_tokens]: 0 leaves zeros. out_fp16 [num_tokens, heads * dim].
 OnecatStatus onecat_ngram_embed_norm_rows_bf16(const uint16_t* rows_bf16, const float* head_w_fp32,

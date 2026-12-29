@@ -68,6 +68,8 @@ pub(super) struct Drafter {
     /// The whole matrix; this rank reads its part of the columns.
     down: DevicePtr,
     out: DevicePtr,
+    /// The vocabulary in INT8, if the files have it so.
+    head: Option<Dense>,
     scale: Vec<f32>,
     /// The head that says how sure the drafter is of a token.
     sure_weight: DevicePtr,
@@ -159,6 +161,10 @@ impl Drafter {
             from_token: Dense::resolve(arena, "draft.correct.token", 2 * inner, hidden)?,
             down: tensor(arena, "draft.correct.down.weight", &[rank, hidden])?,
             out: tensor(arena, "draft.correct.out.weight", &[vocab, rank])?,
+            head: arena
+                .has("draft.head.weight_int8")
+                .then(|| Dense::resolve(arena, "draft.head", vocab, hidden))
+                .transpose()?,
             scale: ops_mem::read_device_vec(scales, MOST_STEPS, stream)?,
             sure_weight: tensor(arena, "draft.sure.weight", &[hidden + rank])?,
             sure_bias: ops_mem::read_device_vec(bias, 1, stream)?[0],
@@ -390,9 +396,23 @@ impl Hy4Rank {
         }
         let last = &self.lm_head.d_last_hidden;
         self.norm_rows(at(&d.x, 0), d.norm, at_mut(last, 0), rows, stream)?;
-        let to = (at_mut(&s.work, 0), s.work.len());
-        self.lm_head
-            .project_logits_only(sess, at(last, 0), rows, to.0, to.1, 32, 4096, stream)?;
+        if let Some(head) = &d.head {
+            let logits = DeviceMutPtr::from_raw(self.lm_head.logits_ptr().cast_mut());
+            let words = [(head, logits, As::Fp16)];
+            self.products(sess, at(last, 0), &words, rows, stream)?;
+        } else {
+            let to = (at_mut(&s.work, 0), s.work.len());
+            self.lm_head.project_logits_only(
+                sess,
+                at(last, 0),
+                rows,
+                to.0,
+                to.1,
+                32,
+                4096,
+                stream,
+            )?;
+        }
         self.pick(ranks, d, dims, stream)
     }
 
@@ -571,19 +591,21 @@ impl Hy4Rank {
         let ids = at_mut(&self.step_io.d_token_ids, 0);
         ops_mem::memcpy_h2d_slice_async(ids, &tokens, stream)?;
         if let Some(ngram) = &mut self.ngram {
-            let positions: Vec<i32> = (0..n * width)
-                .map(|i| round.base_kv_lens[i / width] + (i % width) as i32)
+            // Those of the rows that the check reads.
+            let read = if n == 1 { checked + 1 } else { width };
+            let positions: Vec<i32> = (0..n * read)
+                .map(|i| round.base_kv_lens[i / read] + (i % read) as i32)
                 .collect();
-            let starts: Vec<i32> = (0..=n).map(|s| (s * width) as i32).collect();
+            let starts: Vec<i32> = (0..=n).map(|s| (s * read) as i32).collect();
             let step = Tokens {
-                ids: &tokens[..n * width],
+                ids: &tokens[..n * read],
                 positions: &positions,
                 slots: &round.verify_slot_mapping,
                 starts: &starts,
                 table: &round.block_table,
                 stride: round.max_blocks_per_seq as usize,
             };
-            ngram.prepare(&step, seqs * width, stream)?;
+            ngram.prepare(&step, seqs * read, stream)?;
         }
         // No token is -1: what the target says at the last checked row is taken, and nothing after it.
         drafts[checked..k].fill(-1);

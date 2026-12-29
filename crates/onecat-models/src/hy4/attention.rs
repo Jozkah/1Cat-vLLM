@@ -48,7 +48,7 @@ impl Hy4Rank {
             Some((at(&s.recent, 0), self.cfg.window as i32))
         };
         self.attention(ranks, w, cache, given, dims, lists_done, stream)?;
-        self.write_streams(flow, ranks.1, w.out_norm, rows, stream)
+        self.write_streams(flow, w.out_norm, rows, stream)
     }
 
     /// This rank's part of the block's output, into `s.out`, from the normed input in `s.normed`. `given`: the
@@ -258,7 +258,9 @@ impl Hy4Rank {
         for first in (0..total).step_by(EXCHANGE_ROWS) {
             let rows = EXCHANGE_ROWS.min(total - first);
             let mine = at(&s.queries, first * query * 2);
-            let direct = comm.filter(|c| ranks == 4 && heads == 16 && c.has_nvlink_p2p());
+            let linked = comm.filter(|c| ranks == 4 && c.has_nvlink_p2p());
+            let one_trip = linked.filter(|_| total <= ONE_TRIP_ROWS && matches!(heads, 8 | 16));
+            let direct = linked.filter(|_| heads == 16);
             let (sums, part) = if direct.is_some() {
                 (full_sums, full_part)
             } else {
@@ -310,14 +312,14 @@ impl Hy4Rank {
                 group2_layout: 0,
                 ..Default::default()
             };
+            // The ranks take the same way, since all of them see the same sizes.
+            let own = at(&s.queries, 0);
+            if let Some(c) = one_trip {
+                let (read, join) = (read(own, &s.received), join(&s.received));
+                ops_mla::attn_mla_dcp_latent576_ll_fused(sess, c, &read, &join, stream)?;
+                return Ok(());
+            }
             if let Some(c) = direct {
-                // The ranks take the same way, since all of them see the same sizes.
-                let own = at(&s.queries, 0);
-                if total <= ONE_TRIP_ROWS {
-                    let (read, join) = (read(own, &s.received), join(&s.received));
-                    ops_mla::attn_mla_dcp_latent576_ll_fused(sess, c, &read, &join, stream)?;
-                    return Ok(());
-                }
                 if rows >= DIRECT_ROWS {
                     let read = read(own, &s.received);
                     ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream)?;

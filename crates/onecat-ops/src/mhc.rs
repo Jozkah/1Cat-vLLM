@@ -77,6 +77,22 @@ pub fn hc_plain_step_fp16(desc: &OnecatHcPlainStepDesc, stream: OnecatStream) ->
     Ok(())
 }
 
+/// The same with the block's output in parts, one on each rank: their sum is written in its place. `false`,
+/// with nothing done, where the ranks cannot meet inside of the step.
+#[inline]
+pub fn hc_plain_meet_step_fp16(
+    comm: &Comm,
+    desc: &OnecatHcPlainStepDesc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let status = unsafe { ffi::onecat_hc_plain_meet_step_fp16(comm.raw(), desc, stream) };
+    if status == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
 #[inline]
 pub fn hc_expand_fp32(desc: &OnecatHcCollapseExpandDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_hc_expand_fp32(desc, stream) })?;

@@ -7435,6 +7435,11 @@ crate::onecat_ffi_dispatch! {
         rank_dim: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_plain_meet_step_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatHcPlainStepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_plain_step_fp16(
         desc: *const OnecatHcPlainStepDesc,
         stream: OnecatStream,
@@ -10200,6 +10205,7 @@ crate::onecat_ffi_dispatch! {
         pool: i32,
         max_position: i32,
         weight_scale: f32,
+        picks: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_pooled_index_select(
