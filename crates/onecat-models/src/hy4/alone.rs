@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::mla as ops_mla;
+use onecat_ops::mla_window as ops_window;
 use onecat_ops::{
     Comm, DeviceBuffer, OnecatDtype, OnecatMlaLatent576EarlierDesc, OnecatMlaLatent576WindowDesc,
     OnecatStream, Session,
@@ -87,7 +87,7 @@ impl Hy4Rank {
                 dcp_rank: shape.dcp_rank as i32,
                 virtual_dummy_block: own.dummy_block,
             };
-            ops_mla::attn_mla_latent576_earlier_rows(&desc, stream)?;
+            ops_window::attn_mla_latent576_earlier_rows(&desc, stream)?;
             if let Some(comm) = comm.filter(|_| shape.dcp > 1) {
                 // A row is one rank's and zero on the others.
                 let all = (dims.num_seqs * window * ROW) as usize;
@@ -111,6 +111,6 @@ impl Hy4Rank {
             window,
             softmax_scale: 1.0 / ((NOPE + ROPE) as f32).sqrt(),
         };
-        ops_mla::attn_mla_latent576_window(&desc, stream)
+        ops_window::attn_mla_latent576_window(&desc, stream)
     }
 }

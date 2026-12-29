@@ -15,6 +15,7 @@ pub mod lm_head;
 pub mod mem;
 pub mod mhc;
 pub mod mla;
+pub mod mla_window;
 pub mod moe;
 pub mod norm_hc;
 pub mod runtime;
