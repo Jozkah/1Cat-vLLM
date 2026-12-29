@@ -318,6 +318,7 @@ pub struct ContinuousScheduler {
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
+    pub(super) most_drafted: Option<usize>,
     pub(super) uses_ngram_prefix_seed: bool,
     /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
     pub(super) mtp_prefix_next: bool,
@@ -402,6 +403,7 @@ impl ContinuousScheduler {
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
+            most_drafted: None,
             uses_ngram_prefix_seed: false,
             mtp_prefix_next: false,
             eos_token_ids,
@@ -441,6 +443,7 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self.most_drafted = caps.most_drafted;
         self
     }
 

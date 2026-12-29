@@ -26,6 +26,10 @@ const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 pub struct ModelCapabilities {
     /// Whether adaptive dynamic-K speculative decoding (`--spec-dynamic`) is supported.
     pub supports_dynamic_k: bool,
+    /// Decoding requests up to which drafted rounds are faster than plain steps, for families whose drafter
+    /// can go on after plain steps. `None`: drafts whenever a round is possible, and a request that took a
+    /// plain step drafts no more.
+    pub most_drafted: Option<usize>,
     /// Whether GPU-resident step `N+1` decode CUDA Graph lookahead chaining is supported.
     pub supports_decode_lookahead: bool,
     /// Whether `StepInput.positions` must remain physical KV indices while M-RoPE offsets
@@ -63,6 +67,7 @@ impl ModelFamily {
         match self {
             Self::Qwen35Dense => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -77,6 +82,7 @@ impl ModelFamily {
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -91,6 +97,7 @@ impl ModelFamily {
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: true,
                 supports_decode_graph_with_rope_deltas: false,
@@ -105,6 +112,7 @@ impl ModelFamily {
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -120,6 +128,7 @@ impl ModelFamily {
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -134,6 +143,7 @@ impl ModelFamily {
             },
             Self::HyV4Flash => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: Some(4),
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -148,6 +158,7 @@ impl ModelFamily {
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -162,6 +173,7 @@ impl ModelFamily {
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
@@ -176,6 +188,7 @@ impl ModelFamily {
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
+                most_drafted: None,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,

@@ -245,6 +245,28 @@ impl Hy4Rank {
         Ok(())
     }
 
+    /// The next pass is not a drafted round. A plain step leaves a state for each of its requests behind, which
+    /// is kept only if something else than another plain step of theirs follows.
+    pub(super) fn follow_step(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
+        let next: &[i32] = if input.is_pure_decode {
+            &input.mtp_seq_slots
+        } else {
+            &[]
+        };
+        self.keep_states(next, stream)
+    }
+
+    fn keep_states(&mut self, next: &[i32], stream: OnecatStream) -> Result<()> {
+        let left = std::mem::replace(&mut self.left_states, next.to_vec());
+        let lost = |slot: &i32| *slot >= 0 && !next.contains(slot);
+        if let Some(d) = self.draft.as_ref().filter(|_| left.iter().any(lost)) {
+            for (row, &slot) in left.iter().enumerate() {
+                self.keep_state(d, row, slot, stream)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn draft_prefill_sync(&self, input: &StepInput, stream: OnecatStream) -> Result<()> {
         let Some(d) = &self.draft else {
             return Ok(());
@@ -543,6 +565,7 @@ impl Hy4Rank {
         bucket: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.keep_states(&[], stream)?;
         let d = self.draft.as_ref().context("no drafter")?;
         let (n, k) = (round.num_seqs as usize, round.mtp_steps as usize);
         let (most, width) = (d.steps, k + 1);

@@ -257,6 +257,7 @@ impl Hy4Rank {
             alone,
             ngram,
             draft,
+            left_states: Vec::new(),
             s,
         })
     }

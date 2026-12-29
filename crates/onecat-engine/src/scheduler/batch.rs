@@ -592,6 +592,7 @@ impl ContinuousScheduler {
         let mut rope_pos_deltas = Vec::with_capacity(num_seqs);
         let mut has_rope_delta = false;
         let mut save_gdn_copies = Vec::new();
+        let mut mtp_seq_slots = Vec::new();
         let mut seqs = Vec::with_capacity(num_seqs);
 
         query_start_loc.push(0);
@@ -629,7 +630,10 @@ impl ContinuousScheduler {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
                 // Standard 1-token decode advances target KV without updating MTP KV.
-                seq.mtp_ready = false;
+                seq.mtp_ready &= self.most_drafted.is_some();
+                if self.most_drafted.is_some() {
+                    mtp_seq_slots.push(if seq.mtp_ready { seq.mtp_slot } else { -1 });
+                }
 
                 let last_tok = *seq
                     .generated_tokens
@@ -729,7 +733,7 @@ impl ContinuousScheduler {
                 max_kv_len,
                 is_pure_decode: true,
                 mtp_shifted_tokens: Vec::new(),
-                mtp_seq_slots: Vec::new(),
+                mtp_seq_slots,
                 mtp_produces_output: Vec::new(),
                 engram_prefix_seeds: if has_engram_seed {
                     engram_prefix_seeds

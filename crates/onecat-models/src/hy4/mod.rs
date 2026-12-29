@@ -150,6 +150,8 @@ pub struct Hy4Rank {
     alone: Alone,
     ngram: Option<NgramHost>,
     draft: Option<Drafter>,
+    /// The drafter's slots by the rows of the last pass, if that was a plain step.
+    left_states: Vec<i32>,
     s: Scratch,
 }
 

@@ -976,6 +976,11 @@ impl ContinuousScheduler {
                 ordinary.push(idx);
             }
         }
+        let decoding = draft.len() + ordinary.len();
+        if self.most_drafted.is_some_and(|most| decoding > most) {
+            ordinary.append(&mut draft);
+            ordinary.sort_unstable();
+        }
         // Do not advance ordinary tokens on synchronized rows alongside an incompatible
         // request: that would irreversibly invalidate their draft state.
         if !ordinary.is_empty() && self.policy.ordinary_due {

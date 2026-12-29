@@ -131,10 +131,6 @@ impl Hy4Rank {
     }
 }
 
-/// Requests at once up to which drafting pays. With eight a row costs so much of a round that a draft would have
-/// to be right in four of five cases: 448 tokens/s without drafts and 344 to 356 with them.
-const DRAFTED: usize = 4;
-
 impl ModelRunner for Hy4Rank {
     fn prepare_step(
         &mut self,
@@ -145,6 +141,7 @@ impl ModelRunner for Hy4Rank {
         if let Some(n) = &mut self.ngram {
             n.prepare(&Tokens::of(input), input.num_tokens as usize, stream)?;
         }
+        self.follow_step(input, stream)?;
         let rows = input.num_tokens as usize;
         self.windows.send_step(&self.caches, input, rows, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
@@ -181,6 +178,7 @@ impl ModelRunner for Hy4Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.follow_step(input, stream)?;
         if let Some(n) = &mut self.ngram {
             n.prepare(&Tokens::of(input), bucket_size, stream)?;
         }
@@ -317,7 +315,7 @@ impl ModelRunner for Hy4Rank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.draft.as_ref().map_or(0, |d| d.seqs.min(DRAFTED))
+        self.draft.as_ref().map_or(0, |d| d.seqs)
     }
 
     /// The block is causal, so a shorter one drafts the same tokens as the start of a long one.

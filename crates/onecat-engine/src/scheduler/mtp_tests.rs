@@ -96,6 +96,53 @@ fn p0_08_25_consecutive_c1_mtp_requests_never_exceed_mtp_max_batch() {
 }
 
 #[test]
+fn drafting_stops_above_the_familys_limit_and_goes_on_below_it() {
+    let tok = dummy_tokenizer();
+    let plan = |family| {
+        let kv = PagedKvPool::new(128, 16, true);
+        let mut sched = ContinuousScheduler::new(kv, 128, 8, 64, 256, true, 4, 8, vec![127])
+            .with_model_family(family)
+            .with_spec_dynamic(false);
+        let mut answers = Vec::new();
+        for id in 1..=5u64 {
+            // The first one ends with the first plain step.
+            let most = if id == 1 { 2 } else { 40 };
+            let (req, rx) = make_req(id, vec![id as i32, 2, 3, 4], most, None, 0);
+            sched.enqueue(req);
+            answers.push(rx);
+        }
+        let Some(ScheduledWork::Standard(prefill)) = sched.schedule_next() else {
+            panic!("expected the prompts");
+        };
+        assert_eq!(prefill.input.num_seqs, 5);
+        sched.commit_step(&prefill, &[10, 11, 12, 13, 14], &tok);
+        (sched, answers)
+    };
+
+    let (mut sched, _answers) = plan(ModelFamily::HyV4Flash);
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected a plain step for five requests");
+    };
+    assert_eq!(step.input.num_seqs, 5);
+    // The drafter can follow: the step says where the state of each request goes.
+    let mut slots = step.input.mtp_seq_slots.clone();
+    slots.sort_unstable();
+    assert_eq!(slots, [0, 1, 2, 3, 4]);
+    sched.commit_step(&step, &[20, 21, 22, 23, 24], &tok);
+    let Some(ScheduledWork::MtpRound(round)) = sched.schedule_next() else {
+        panic!("expected a drafted round for the four that are left");
+    };
+    assert_eq!(round.round.num_seqs, 4);
+
+    // Without a limit: the one with a single token left takes a plain step, the others draft.
+    let (mut sched, _answers) = plan(ModelFamily::Qwen35Dense);
+    let Some(ScheduledWork::MtpRound(round)) = sched.schedule_next() else {
+        panic!("expected a drafted round");
+    };
+    assert_eq!(round.round.num_seqs, 4);
+}
+
+#[test]
 fn p0_10_mtp_partial_accept_rolls_back_draft_kv_block_before_radix_commit() {
     let tok = dummy_tokenizer();
     let kv = PagedKvPool::new(32, 4, true);
