@@ -11,7 +11,6 @@ use crate::pack_dsv41_layers::{
     PreparedRepEntry, PreparedShardedEntry, emit_rep_bytes, write_sharded_entries_parallel,
 };
 use crate::pack_qwen4::pack_qwen4_linear::{ShardedTensor, write_sharded_tensor};
-use crate::pack_qwen4_aux::packer_threads;
 use crate::quantize_int8::quantize_int8;
 use crate::stream_writer::StreamingOnecwWriter;
 
@@ -124,6 +123,9 @@ pub(super) fn emit_sharded(
     Ok(())
 }
 
+/// Heads that are joined at the same time.
+const MOST_JOINS: usize = 16;
+
 /// A head's query is a product of the latent with `q_b_proj`, of which `w_uk` then takes the part without a
 /// rotation to the width of the cache. This puts one matrix in the place of both: for every head the rows of
 /// the cache's width, then those with a rotation, first the first numbers of all pairs and then the second.
@@ -172,7 +174,9 @@ fn join_queries(entries: Vec<PreparedShardedEntry>) -> Result<Vec<PreparedSharde
         }
     };
     let of_head = (latent + rope) * cols * 2;
-    let share = heads.div_ceil(packer_threads().max(1));
+    // A head takes 100 million products, a layer has up to 64.
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = heads.div_ceil(cores.clamp(1, MOST_JOINS));
     let per_rank = k
         .per_rank
         .iter()

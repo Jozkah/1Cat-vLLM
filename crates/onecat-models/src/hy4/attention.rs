@@ -345,13 +345,11 @@ impl Hy4Rank {
                 ops_mla::attn_mla_latent576_one_trip(sess, c, keep, &read, &join, stream)?;
                 return Ok(());
             }
-            if let Some(c) = direct {
-                if rows >= DIRECT_ROWS {
-                    let read = read(own, &s.received);
-                    ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream)?;
-                    ops_mla::attn_mla_dcp_combine_invrope(&join(&s.received), stream)?;
-                    continue;
-                }
+            if let Some(c) = direct.filter(|_| rows >= DIRECT_ROWS) {
+                let read = read(own, &s.received);
+                ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream)?;
+                ops_mla::attn_mla_dcp_combine_invrope(&join(&s.received), stream)?;
+                continue;
             }
             let queries = if ranks > 1 {
                 ops_comm::all_gather(
