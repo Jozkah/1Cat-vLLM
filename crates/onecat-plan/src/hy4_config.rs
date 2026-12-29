@@ -254,9 +254,9 @@ impl Hy4Config {
     }
 }
 
-/// Snapshots of prefixes that the caches make room for, for each request that runs at once. One is as large as
-/// the paged rows of 1,100 tokens, and a conversation that waits for its next turn needs one.
-const SNAPSHOTS_OF_A_REQUEST: usize = 16;
+/// Snapshots of prefixes that the caches make room for: these, or four for each request that runs at once. One
+/// takes the memory of 1,100 tokens in the paged layers, and a conversation needs one for its next turn.
+const SNAPSHOTS: usize = 128;
 
 /// Tokens behind the window that a request keeps, for a snapshot that ends a little before its last token.
 pub const WINDOW_SLACK: usize = 64;
@@ -286,7 +286,7 @@ pub(crate) fn caches(
     let of_snapshot =
         (c.window_tail(block) * block * c.window_token_bytes()).div_ceil(ranks) as u64;
     let snapshots = snapshots(of_snapshot, block_bytes, bytes.saturating_sub(of(0)))
-        .min((requests * SNAPSHOTS_OF_A_REQUEST).max(128));
+        .min(SNAPSHOTS.max(requests * 4));
     let window_bytes = of(snapshots);
     Hy4Caches {
         paged_bytes: bytes.saturating_sub(window_bytes),
@@ -368,7 +368,7 @@ mod tests {
             64
         });
         assert_eq!(caches.snapshots, 64);
-        for (requests, wanted) in [(1, 128), (8, 128), (64, 1024)] {
+        for (requests, wanted) in [(1, 128), (8, 128), (64, 256)] {
             let many = super::caches(&c, (16, 4), (requests, 4096), 5 << 30, |_, _, _| 2048);
             assert_eq!(many.snapshots, wanted);
         }
