@@ -216,7 +216,8 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
-            "draft.fuse.proj.weight" => has_mtp_fc = true,
+            // The matrices have another name if the packer put them into INT8, this one never has.
+            "draft.fuse.gates" => has_mtp_fc = true,
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
