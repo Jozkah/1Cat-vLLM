@@ -938,6 +938,9 @@ inline OnecatStatus ensure_archy_smem(int dev_id) {
   st = cfg(mla576_archy_hmma_kernel<true, true>,
            "mla576_archy_hmma_kernel<1,1>(smem)");
   if (st != ONECAT_OK) return st;
+  st = cfg(mla576_archy_hmma_kernel<false, false, 8>,
+           "mla576_archy_hmma_kernel<0,0,8>(smem)");
+  if (st != ONECAT_OK) return st;
   g_m576_smem_mask.fetch_or(bit, std::memory_order_release);
   return ONECAT_OK;
 }

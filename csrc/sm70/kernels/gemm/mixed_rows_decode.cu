@@ -223,10 +223,12 @@ template <int Warps>
 void launch(const Pod& d, int blocks, cudaStream_t stream) {
   if (d.m <= 8) {
     mixed_rows_kernel<Warps, 1><<<blocks, Warps * 32, 0, stream>>>(d);
-  } else if (d.m <= 16) {
-    mixed_rows_kernel<Warps, 2><<<blocks, Warps * 32, 0, stream>>>(d);
-  } else {
-    mixed_rows_kernel<Warps, 4><<<blocks, Warps * 32, 0, stream>>>(d);
+  } else if constexpr (Warps == 4) {
+    if (d.m <= 16) {
+      mixed_rows_kernel<4, 2><<<blocks, 128, 0, stream>>>(d);
+    } else {
+      mixed_rows_kernel<4, 4><<<blocks, 128, 0, stream>>>(d);
+    }
   }
 }
 
@@ -281,18 +283,18 @@ extern "C" OnecatStatus onecat_gemm_mixed_rows(const OnecatGemmMixedRowsDesc* de
   onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
   if (guard.err != cudaSuccess) return onecat::detail::check_cuda(guard.err, "onecat_gemm_mixed_rows");
   const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  // The fastest by measurement on V100-SXM2: in a short step as many as let one round of the loop, or two
+  // that are full, take all groups; with more tokens fewer blocks fit an SM.
+  const int groups = d.k / kGroup;
   int warps = desc->warps;
-  if (warps == 0) {
-    const int groups = d.k / kGroup;
-    warps = groups <= 8 ? 4 : (groups <= 16 ? 8 : 12);
-  }
-  switch (warps) {
-    case 4: launch<4>(d, blocks, cs); break;
-    case 6: launch<6>(d, blocks, cs); break;
-    case 8: launch<8>(d, blocks, cs); break;
-    case 12: launch<12>(d, blocks, cs); break;
-    case 16: launch<16>(d, blocks, cs); break;
-    default: return bad("4, 6, 8, 12 or 16 warps");
+  if (warps == 0) warps = d.m > 8 || groups <= 8 ? 4 : (groups % 24 == 0 ? 12 : 8);
+  if (warps != 4 && (d.m > 8 || (warps != 8 && warps != 12))) return bad("4 warps, or for up to 8 tokens 8 or 12");
+  if (warps == 4) {
+    launch<4>(d, blocks, cs);
+  } else if (warps == 8) {
+    launch<8>(d, blocks, cs);
+  } else {
+    launch<12>(d, blocks, cs);
   }
   return onecat::sm70::check_kernel_launch("mixed_rows_kernel");
 }

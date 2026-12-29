@@ -132,6 +132,8 @@ void bench(int rows, int heads) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // As in the engine: a rank that loads a kernel would wait for one that waits for it.
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   int gpus = 0;
   if (cudaGetDeviceCount(&gpus) != cudaSuccess || gpus < W) { std::puts("four GPUs needed"); return 77; }
   OnecatSession sessions[W];

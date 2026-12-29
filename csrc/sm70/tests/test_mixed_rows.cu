@@ -147,7 +147,8 @@ void run(const Case& c, OnecatStream st, std::mt19937& rng) {
   }
   for (int m : {1, 2, 5, 8, 9, 16, 17, 32}) {
     d.m = m;
-    for (int warps : {0, 4, 6, 8, 12, 16}) {
+    for (int warps : {0, 4, 8, 12}) {
+      if (m > 8 && warps > 4) continue;
       d.warps = warps;
       for (int i = 0; i < c.n; ++i) cudaMemsetAsync(outs[i], kFill, bytes[i], g_cs);
       CHECK(onecat_gemm_mixed_rows(&d, st) == ONECAT_OK, "%s m=%d: %s", c.name, m, onecat_last_error());
@@ -214,6 +215,7 @@ void refuses(OnecatStream st) {
   bad("one in INT8 beside one in FP16", [&](auto& d) { d.a1 = mem; d.k = 256; d.k0 = 128; d.weights1[0] = mem; });
   bad("nothing beside", [&](auto& d) { d.a1 = mem; d.k0 = 128; d.weights1[0] = d.scales1[0] = mem; });
   bad("5 warps", [](auto& d) { d.warps = 5; });
+  bad("8 warps for 9 tokens", [](auto& d) { d.warps = 8; d.m = 9; });
 }
 
 // Microseconds of a launch in a recorded graph, every one over weights that no cache holds.
@@ -266,7 +268,8 @@ void bench(OnecatStream st) {
     std::printf("%-44s %5.1f MB\n", s.name, bytes / 1e6);
     for (int m : {1, 3, 5, 8, 16, 32}) {
       std::printf("   %2d rows:", m);
-      for (int warps : {4, 6, 8, 12, 16}) {
+      for (int warps : {4, 8, 12}) {
+        if (m > 8 && warps > 4) continue;
         const double t = timed([&](int slot) {
           char* p = mem + bytes * slot;
           auto take = [&](size_t n) { char* q = p; p += (n + 255) / 256 * 256; return q; };

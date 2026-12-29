@@ -355,7 +355,7 @@ typedef struct OnecatGemmMixedRowsDesc {
   int32_t m;
   int32_t k;                // All columns
   int32_t k0;               // Columns of weights[i] with a1
-  int32_t warps;            // 0: the fastest number; benchmarks: 4, 6, 8, 12 or 16 a block
+  int32_t warps;            // 0: the fastest number; benchmarks: 4 a block, up to 8 tokens also 8 or 12
 } OnecatGemmMixedRowsDesc;
 
 OnecatStatus onecat_gemm_mixed_rows(const OnecatGemmMixedRowsDesc* desc,
