@@ -13313,6 +13313,151 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaLatent576PrepDesc, norm_eps),
     ),
     (
+        "OnecatMlaLatent576WindowDesc",
+        None,
+        size_of::<ffi::OnecatMlaLatent576WindowDesc>(),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("rows_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, rows_fp16),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("earlier_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, earlier_fp16),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("attn_sink_fp32"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, attn_sink_fp32),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, query_start_loc),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, positions),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("window"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, window),
+    ),
+    (
+        "OnecatMlaLatent576WindowDesc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatent576WindowDesc, softmax_scale),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        None,
+        size_of::<ffi::OnecatMlaLatent576EarlierDesc>(),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("c_kv_cache_i8"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, c_kv_cache_i8),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("c_kv_scales_fp32"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, c_kv_scales_fp32),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("k_rope_cache_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, k_rope_cache_fp16),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, block_table),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("token_to_row"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, token_to_row),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, query_start_loc),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, positions),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, num_seqs),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("window"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, window),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, block_size),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("dcp_size"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, dcp_size),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("dcp_rank"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, dcp_rank),
+    ),
+    (
+        "OnecatMlaLatent576EarlierDesc",
+        Some("virtual_dummy_block"),
+        offset_of!(ffi::OnecatMlaLatent576EarlierDesc, virtual_dummy_block),
+    ),
+    (
         "OnecatMlaDcpLatent576AttnDesc",
         None,
         size_of::<ffi::OnecatMlaDcpLatent576AttnDesc>(),

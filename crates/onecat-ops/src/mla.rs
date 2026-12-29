@@ -8,7 +8,8 @@ use onecat_sys::ffi::{
     OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
     OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc,
     OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576EarlierDesc,
+    OnecatMlaLatent576PrepDesc, OnecatMlaLatent576WindowDesc, OnecatMlaPrepDesc,
     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
     OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
     OnecatPagedLatentWriteDesc, OnecatPooledIndexKeysDesc, OnecatPooledIndexScoreDesc,
@@ -769,6 +770,24 @@ pub fn attn_draft_lists(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// A long pass over the last tokens, by a rank alone.
+pub fn attn_mla_latent576_window(
+    desc: &OnecatMlaLatent576WindowDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent576_window(desc, stream) })?;
+    Ok(())
+}
+
+/// What this rank has of the rows that such a pass reads from before it, and zeros for the others' rows.
+pub fn attn_mla_latent576_earlier_rows(
+    desc: &OnecatMlaLatent576EarlierDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent576_earlier_rows(desc, stream) })?;
     Ok(())
 }
 

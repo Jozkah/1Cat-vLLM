@@ -28,6 +28,17 @@ use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE,
 const ONE_TRIP_ROWS: i32 = 20;
 const DIRECT_ROWS: usize = 40;
 
+/// Which tokens the rows of a pass read.
+#[derive(Clone, Copy)]
+pub(super) enum Reads {
+    /// Those that the index picks.
+    Picked,
+    /// The last ones.
+    Near,
+    /// These, and how many places a row has for them.
+    Listed(DevicePtr, i32),
+}
+
 /// A block table, the row of it that every token reads, and the block that stands for none.
 struct Places {
     table: DevicePtr,
@@ -51,24 +62,23 @@ impl Hy4Rank {
         let streams = (at(&s.streams, 0), at_mut(&s.normed, 0));
         let (mix, rows) = (&layer.attn_mix, dims.num_tokens);
         self.read_streams(flow, mix, layer.attn_norm, streams, rows, stream)?;
-        let given = if w.index.is_some() {
-            None
+        let reads = if w.index.is_some() {
+            Reads::Picked
         } else {
-            Some((at(&s.recent, 0), self.cfg.window as i32))
+            Reads::Near
         };
-        self.attention(ranks, w, cache, given, dims, lists_done, stream)?;
+        self.attention(ranks, w, cache, reads, dims, lists_done, stream)?;
         self.write_streams(flow, w.out_norm, rows, stream)
     }
 
-    /// This rank's part of the block's output, into `s.out`, from the normed input in `s.normed`. `given`: the
-    /// tokens that every row reads and how many places a row has for them. Without it the index picks them.
+    /// This rank's part of the block's output, into `s.out`, from the normed input in `s.normed`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attention(
         &self,
         (sess, comm): (&Session, Option<&Comm>),
         w: &Attention,
         cache: &Cache,
-        given: Option<(DevicePtr, i32)>,
+        reads: Reads,
         dims: GraphCaptureDims,
         lists_done: bool,
         stream: OnecatStream,
@@ -109,7 +119,11 @@ impl Hy4Rank {
         }
         self.products(sess, at(&s.q_latent, 0), &ways, rows, stream)?;
         // In a short pass the rows can wait for the launch that sends the queries around.
-        let keep = self.keep_rows(w, cache, dims);
+        let mut keep = self.keep_rows(w, cache, dims);
+        let alone = matches!(reads, Reads::Near) && self.takes_alone(w, dims);
+        if alone {
+            keep.kv_normed_out_fp16 = self.alone.rows.as_mut_ptr();
+        }
         let one_trip = self.one_trip(comm, w.heads, rows);
         let later = one_trip.is_some() && matches!(w.queries, Queries::Whole(_));
         if !later {
@@ -126,16 +140,21 @@ impl Hy4Rank {
             )?;
         }
 
-        let list = match (given, &w.index, &cache.index) {
-            (Some(list), _, _) => list,
-            (None, Some(index), Some(keys)) => {
-                self.run_index(sess, comm, index, keys, dims, lists_done, stream)?;
-                (at(&s.found, 0), TOPK)
-            }
-            _ => bail!("nothing says which tokens the block reads"),
-        };
-        let later = later.then_some(&keep);
-        self.attend(sess, (comm, one_trip, later), w, cache, list, dims, stream)?;
+        if alone {
+            self.attend_alone(comm, w, cache, dims, stream)?;
+        } else {
+            let list = match (reads, &w.index, &cache.index) {
+                (Reads::Listed(tokens, places), _, _) => (tokens, places),
+                (Reads::Near, _, _) => (at(&s.recent, 0), self.cfg.window as i32),
+                (Reads::Picked, Some(index), Some(keys)) => {
+                    self.run_index(sess, comm, index, keys, dims, lists_done, stream)?;
+                    (at(&s.found, 0), TOPK)
+                }
+                _ => bail!("nothing says which tokens the block reads"),
+            };
+            let later = later.then_some(&keep);
+            self.attend(sess, (comm, one_trip, later), w, cache, list, dims, stream)?;
+        }
 
         let (values, gate) = (at_mut(&s.heads, 0), at(&s.gate, 0));
         let short = ops_mla::attn_head_values_gated_fp16(

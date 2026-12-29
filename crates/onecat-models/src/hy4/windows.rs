@@ -34,6 +34,8 @@ pub(super) struct Windows {
     ranks: usize,
     rank: usize,
     round: Vec<Round>,
+    /// A request of the pass has tokens before it.
+    pub(super) goes_on: bool,
     pub(super) snapshots: usize,
     /// Slots of running requests; the one behind them is nobody's, and then the snapshots follow.
     pub(super) running: usize,
@@ -77,6 +79,7 @@ impl Windows {
             ranks,
             rank,
             round: Vec::new(),
+            goes_on: false,
             snapshots: z.snapshots,
             running: z.running,
         })
@@ -96,6 +99,7 @@ impl Windows {
         padded: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.goes_on = requests.iter().any(|r| r.1 > 0);
         let mut rows = Vec::with_capacity(padded);
         for &(slot, first, end) in requests {
             let row = if (0..self.running as i32).contains(&slot) {

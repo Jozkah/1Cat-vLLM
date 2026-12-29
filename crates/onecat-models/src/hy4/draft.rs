@@ -29,6 +29,7 @@ use crate::{
     StepInput, spec_graph_key,
 };
 
+use super::attention::Reads;
 use super::dense::Dense;
 use super::ngram::Tokens;
 use super::short::As;
@@ -386,7 +387,7 @@ impl Hy4Rank {
             let (x, normed) = (at(&d.x, 0), at_mut(&s.normed, 0));
             self.norm_rows(x, layer.norm, normed, rows, stream)?;
             let cache = &self.caches[layer.target];
-            let list = Some((at(&d.lists, 0), TOPK));
+            let list = Reads::Listed(at(&d.lists, 0), TOPK);
             self.attention(ranks, &layer.attn, cache, list, dims, false, stream)?;
             self.add_out(d, comm, Some(layer.attn.out_norm), rows, stream)?;
             self.norm_rows(x, layer.ffn_norm, normed, rows, stream)?;

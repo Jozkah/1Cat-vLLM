@@ -17,6 +17,7 @@ use crate::blocks::{
     default_graph_headroom_bytes, query_live_kv_budget,
 };
 
+use super::alone::Alone;
 use super::draft::{Drafter, MOST_SEQS, state_places};
 use super::ngram::NgramHost;
 use super::weights;
@@ -158,6 +159,7 @@ impl Hy4Rank {
             step_rows: tokens,
         };
         let windows = Windows::new(sess, &sizes, (dcp, shape.dcp_rank), stream)?;
+        let alone = Alone::new(sess, tokens, cfg.window)?;
         // The caches of the others get what is left.
         let of_block = block * cfg.token_bytes();
         let host_tables = if cfg.ngram.layers.is_empty() {
@@ -252,6 +254,7 @@ impl Hy4Rank {
             caches,
             step_io,
             windows,
+            alone,
             ngram,
             draft,
             s,

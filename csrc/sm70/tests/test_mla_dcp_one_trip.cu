@@ -56,6 +56,13 @@ size_t part_bytes(int rows, int heads, size_t* sums) {
   return *sums + (size_t(rows) * heads * 4 + 255) / 256 * 256;
 }
 
+// For every rank from a thread of its own: in long exchanges they tell each other where their buffers are.
+template <class F> void each(F&& f) {
+  std::vector<std::thread> ranks;
+  for (int i = 0; i < W; ++i) ranks.emplace_back([&f, i] { OK(cudaSetDevice(i)); f(i); });
+  for (auto& t : ranks) t.join();
+}
+
 OnecatMlaLatent576PrepDesc keep(int i, int rows, int heads) {
   const Rank& r = g[i];
   OnecatMlaLatent576PrepDesc p{};
@@ -80,15 +87,11 @@ void go(int way, int rows, int heads) {
     c[i].out_partials_fp16 = r.received; c[i].lse_partials_fp32 = reinterpret_cast<float*>(r.received + sums); c[i].attn_sink_fp32 = r.sink; c[i].out_fp16 = r.out[way & 1]; c[i].peer_stride_bytes = part; c[i].num_tokens = rows; c[i].num_q_heads = heads; c[i].head_dim = 512; c[i].num_shards = W; c[i].max_position = kContext;
   }
   if (way == 5) {
-    // The ranks tell each other where their buffers are, each from a thread of its own.
-    std::vector<std::thread> ranks;
-    for (int i = 0; i < W; ++i) ranks.emplace_back([&, i] {
-      OK(cudaSetDevice(i));
+    each([&](int i) {
       a[i].out_local_fp16 = g[i].received; a[i].lse_local_fp32 = reinterpret_cast<float*>(g[i].received + sums);
       ST(onecat_attn_mla_dcp_latent576_p2p(g[i].sess, g[i].comm, &a[i], g[i].st));
       ST(onecat_attn_mla_dcp_combine_invrope(&c[i], g[i].st));
     });
-    for (auto& t : ranks) t.join();
     return;
   }
   if (way > 0) {
@@ -101,10 +104,12 @@ void go(int way, int rows, int heads) {
     }
     return;
   }
-  for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_comm_all_gather(g[i].comm, g[i].q, g[i].q_all, size_t(rows) * heads * 576, ONECAT_DTYPE_FP16, g[i].st)); }
-  for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_attn_mla_dcp_latent576(g[i].sess, &a[i], g[i].st)); }
-  for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_comm_all_to_all(g[i].comm, g[i].partial, g[i].received, part / 2, ONECAT_DTYPE_FP16, g[i].st)); }
-  for (int i = 0; i < W; ++i) { OK(cudaSetDevice(i)); ST(onecat_attn_mla_dcp_combine_invrope(&c[i], g[i].st)); }
+  each([&](int i) {
+    ST(onecat_comm_all_gather(g[i].comm, g[i].q, g[i].q_all, size_t(rows) * heads * 576, ONECAT_DTYPE_FP16, g[i].st));
+    ST(onecat_attn_mla_dcp_latent576(g[i].sess, &a[i], g[i].st));
+    ST(onecat_comm_all_to_all(g[i].comm, g[i].partial, g[i].received, part / 2, ONECAT_DTYPE_FP16, g[i].st));
+    ST(onecat_attn_mla_dcp_combine_invrope(&c[i], g[i].st));
+  });
 }
 
 void sync() { for (Rank& r : g) OK(cudaStreamSynchronize(r.cs)); }
@@ -179,7 +184,7 @@ void bench(int rows, int heads) {
     OK(cudaEventElapsedTime(&ms, a[0], b[0]));
     us[way] = ms * 1e3 / kTimes;
   }
-  std::printf("%2d heads, %d rows: %.1f us in four launches or more, %.1f us together; with the rows to store %.1f us in two steps, %.1f us in one (one host thread starts all ranks)\n", heads, rows, us[0], us[1], us[2], us[3]);
+  std::printf("%2d heads, %d rows: %.1f us in four launches or more, %.1f us together; with the rows to store %.1f us in two steps, %.1f us in one (one host thread starts all ranks but for the four launches)\n", heads, rows, us[0], us[1], us[2], us[3]);
 }
 
 // The kernel alone in passes of 31 rows, which the kernel for short passes takes, and in one of 512. Then both ways.

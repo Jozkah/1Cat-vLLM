@@ -678,6 +678,47 @@ OnecatStatus onecat_attn_draft_lists(const int32_t* picks, const int32_t* slots,
                                      int32_t num_seqs, int32_t width, int32_t topk,
                                      OnecatStream stream);
 
+// Long passes over the last `window` tokens, for which a rank needs no other: it has the pass's rows anyway,
+// and gets those before it from onecat_attn_mla_latent576_earlier_rows and a sum over the ranks.
+typedef struct OnecatMlaLatent576WindowDesc {
+  const void* q_fp16;  // [num_tokens, num_q_heads, 576] FP16, rotated
+  const void* rows_fp16;  // [num_tokens, 576] FP16: the pass's own rows, normed and rotated
+  const void* earlier_fp16;  // [num_seqs, window, 576] FP16: a request's rows before the pass, the last one at the end
+  const float* attn_sink_fp32;  // Optional [num_q_heads] FP32
+  void* out_fp16;  // [num_tokens, num_q_heads, 512] FP16, over the weights' sum with the sink's
+  const int32_t* token_to_seq;  // [num_tokens]
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  const int32_t* positions;  // [num_tokens]; those of a request follow each other
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t window;
+  float softmax_scale;
+} OnecatMlaLatent576WindowDesc;
+
+typedef struct OnecatMlaLatent576EarlierDesc {
+  const void* c_kv_cache_i8;  // [phys_blocks, block_size, 512] INT8
+  const float* c_kv_scales_fp32;  // [phys_blocks, block_size, 8] FP32
+  const void* k_rope_cache_fp16;  // [phys_blocks, block_size, 64] FP16
+  const int32_t* block_table;  // [rows, max_blocks_per_seq]
+  const int32_t* token_to_row;  // [num_tokens]: a token's row of the block table
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  const int32_t* positions;  // [num_tokens]
+  void* out_fp16;  // [num_seqs, window, 576] FP16
+  int32_t num_seqs;
+  int32_t window;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t dcp_size;
+  int32_t dcp_rank;
+  int32_t virtual_dummy_block;
+} OnecatMlaLatent576EarlierDesc;
+
+OnecatStatus onecat_attn_mla_latent576_window(const OnecatMlaLatent576WindowDesc* desc, OnecatStream stream);
+
+// The rows before the pass that this rank has, and zeros for those of the others.
+OnecatStatus onecat_attn_mla_latent576_earlier_rows(const OnecatMlaLatent576EarlierDesc* desc,
+                                                    OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

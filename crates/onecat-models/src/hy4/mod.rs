@@ -6,6 +6,7 @@
 //! its output. 512 experts work in half the width. Four layers look up rows for the token's n-grams in a
 //! table that stays in host memory.
 
+mod alone;
 mod attention;
 mod dense;
 mod draft;
@@ -26,6 +27,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead, VocabParallelEmbed};
 
+use alone::Alone;
 use draft::Drafter;
 use ngram::NgramHost;
 use weights::{Layer, Mix};
@@ -145,6 +147,7 @@ pub struct Hy4Rank {
     caches: Vec<Cache>,
     step_io: StepDeviceStaging,
     windows: Windows,
+    alone: Alone,
     ngram: Option<NgramHost>,
     draft: Option<Drafter>,
     s: Scratch,

@@ -9422,6 +9422,84 @@ impl Default for OnecatMlaLatent576PrepDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatent576WindowDesc {
+    pub q_fp16: *const c_void,
+    pub rows_fp16: *const c_void,
+    pub earlier_fp16: *const c_void,
+    pub attn_sink_fp32: *const f32,
+    pub out_fp16: *mut c_void,
+    pub token_to_seq: *const i32,
+    pub query_start_loc: *const i32,
+    pub positions: *const i32,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub window: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaLatent576WindowDesc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            rows_fp16: std::ptr::null(),
+            earlier_fp16: std::ptr::null(),
+            attn_sink_fp32: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            token_to_seq: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            positions: std::ptr::null(),
+            num_tokens: 0,
+            num_q_heads: 0,
+            window: 0,
+            softmax_scale: 1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatent576EarlierDesc {
+    pub c_kv_cache_i8: *const c_void,
+    pub c_kv_scales_fp32: *const f32,
+    pub k_rope_cache_fp16: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_row: *const i32,
+    pub query_start_loc: *const i32,
+    pub positions: *const i32,
+    pub out_fp16: *mut c_void,
+    pub num_seqs: i32,
+    pub window: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_dummy_block: i32,
+}
+
+impl Default for OnecatMlaLatent576EarlierDesc {
+    fn default() -> Self {
+        Self {
+            c_kv_cache_i8: std::ptr::null(),
+            c_kv_scales_fp32: std::ptr::null(),
+            k_rope_cache_fp16: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_row: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            positions: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            num_seqs: 0,
+            window: 0,
+            max_blocks_per_seq: 0,
+            block_size: 0,
+            dcp_size: 0,
+            dcp_rank: 0,
+            virtual_dummy_block: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMlaDcpLatent576AttnDesc {
     pub q_fp16: *const c_void,
     pub win_ring_fp16: *const c_void,
@@ -10245,6 +10323,14 @@ crate::onecat_ffi_dispatch! {
         num_seqs: i32,
         width: i32,
         topk: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent576_window(
+        desc: *const OnecatMlaLatent576WindowDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent576_earlier_rows(
+        desc: *const OnecatMlaLatent576EarlierDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_head_values_gated_fp16(

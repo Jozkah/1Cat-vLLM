@@ -1294,6 +1294,21 @@ extern "C" OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
   return ONECAT_ERR_UNSUPPORTED;
 }
 
+// Not made for this architecture: long passes go over all ranks.
+extern "C" OnecatStatus onecat_attn_mla_latent576_window(
+    const OnecatMlaLatent576WindowDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_attn_mla_latent576_earlier_rows(
+    const OnecatMlaLatent576EarlierDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 extern "C" OnecatStatus onecat_attn_mla_latent576_one_trip(
     OnecatSession, OnecatComm, const OnecatMlaLatent576PrepDesc*, const OnecatMlaDcpLatent576AttnDesc*,
     const OnecatMlaDcpCombineDesc*, OnecatStream) {
