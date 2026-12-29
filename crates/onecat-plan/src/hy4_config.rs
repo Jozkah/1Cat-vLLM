@@ -254,6 +254,10 @@ impl Hy4Config {
     }
 }
 
+/// Snapshots of prefixes that the caches make room for, for each request that runs at once. One is as large as
+/// the paged rows of 1,100 tokens, and a conversation that waits for its next turn needs one.
+const SNAPSHOTS_OF_A_REQUEST: usize = 16;
+
 /// Tokens behind the window that a request keeps, for a snapshot that ends a little before its last token.
 pub const WINDOW_SLACK: usize = 64;
 
@@ -281,7 +285,8 @@ pub(crate) fn caches(
     let block_bytes = (block * c.token_bytes()).div_ceil(ranks) as u64;
     let of_snapshot =
         (c.window_tail(block) * block * c.window_token_bytes()).div_ceil(ranks) as u64;
-    let snapshots = snapshots(of_snapshot, block_bytes, bytes.saturating_sub(of(0)));
+    let snapshots = snapshots(of_snapshot, block_bytes, bytes.saturating_sub(of(0)))
+        .min((requests * SNAPSHOTS_OF_A_REQUEST).max(128));
     let window_bytes = of(snapshots);
     Hy4Caches {
         paged_bytes: bytes.saturating_sub(window_bytes),
@@ -363,6 +368,10 @@ mod tests {
             64
         });
         assert_eq!(caches.snapshots, 64);
+        for (requests, wanted) in [(1, 128), (8, 128), (64, 1024)] {
+            let many = super::caches(&c, (16, 4), (requests, 4096), 5 << 30, |_, _, _| 2048);
+            assert_eq!(many.snapshots, wanted);
+        }
         assert_eq!(caches.paged_bytes + caches.window_bytes, 5 << 30);
         assert_eq!(caches.block_bytes, 16 * 11_544 / 4);
         // Room for more than twice the context that a row in all layers would leave.
