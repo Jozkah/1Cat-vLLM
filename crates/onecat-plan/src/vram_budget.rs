@@ -687,8 +687,32 @@ fn compute_generic_vram_budget(
         );
         (kv_cache_bytes, 0u64, bpb, slots)
     } else if model_cfg.family == ModelFamily::HyV4Flash {
-        let bytes = block_size * model_cfg.hy4.token_bytes() as u64;
-        (kv_cache_bytes, 0, bytes.div_ceil(dcp_div), 0)
+        let requests = config.max_concurrency.clamp(1, 64);
+        let split = crate::hy4_config::caches(
+            &model_cfg.hy4,
+            (config.block_size, dcp_size.max(1)),
+            (requests, prefill_chunk),
+            kv_cache_bytes,
+            |of_snapshot, of_block, free| {
+                let min_kv = target_min_kv_bytes(config, model_cfg, of_block, free);
+                let enabled = config.enable_prefix_cache;
+                crate::state_pool_budget::compute_unified_prefix_state_slots(
+                    enabled,
+                    of_snapshot,
+                    free,
+                    requests,
+                    min_kv,
+                    prefix_ratio,
+                )
+                .0
+            },
+        );
+        (
+            split.paged_bytes,
+            split.window_bytes,
+            split.block_bytes,
+            split.snapshots,
+        )
     } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
         let global_main = (local_full_layers / 6).max(1);
         let swa_main = local_full_layers.saturating_sub(global_main);

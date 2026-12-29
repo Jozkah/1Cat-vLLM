@@ -17,9 +17,10 @@ use crate::blocks::{
     default_graph_headroom_bytes, query_live_kv_budget,
 };
 
-use super::draft::{Drafter, MOST_SEQS};
+use super::draft::{Drafter, MOST_SEQS, state_places};
 use super::ngram::NgramHost;
 use super::weights;
+use super::windows::{WindowSizes, Windows};
 use super::{
     Cache, EXCHANGE_ROWS, Hy4Rank, IndexCache, LATENT, NGRAM_ROWS, NOPE, POOLS, ROPE, ROW,
     SEARCH_ROWS, Scratch, Shape, TOPK, VALUE,
@@ -139,13 +140,25 @@ impl Hy4Rank {
             max_owned_blocks,
             max_context: plan.max_context as i32,
             step_rows: tokens,
-            places: max_batch,
         };
         let s = scratch(sess, model, &shape, tokens, max_batch, stream)?;
         let draft = Drafter::open(sess, &arena, model, (tp, steps, max_batch), stream)?;
         ops_mem::stream_sync(stream)?;
 
-        // The caches get what is left.
+        // The blocks of the layers with a window have to be the same on every rank, so they go by the plan.
+        let snapshots = plan.prefix_state.l1_gpu_slots;
+        let sizes = WindowSizes {
+            window: cfg.window,
+            block,
+            blocks: cfg.window_blocks((block, dcp), (max_batch, tokens, snapshots)),
+            running: state_places(max_batch, draft.as_ref().map(|d| (d.seqs, d.steps))),
+            snapshots,
+            requests: max_batch,
+            stride: plan.max_context.div_ceil(block).max(64),
+            step_rows: tokens,
+        };
+        let windows = Windows::new(sess, &sizes, (dcp, shape.dcp_rank), stream)?;
+        // The caches of the others get what is left.
         let of_block = block * cfg.token_bytes();
         let host_tables = if cfg.ngram.layers.is_empty() {
             0
@@ -160,7 +173,9 @@ impl Hy4Rank {
                 graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, steps),
                 prefill_lane_bytes: 0,
                 deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
-                post_kv_fixed_bytes: 2 * of_block + host_tables,
+                post_kv_fixed_bytes: 2 * of_block
+                    + host_tables
+                    + cfg.window_bytes(sizes.blocks, (block, dcp)),
             },
             plan.vram.kv_cache_bytes as usize,
         );
@@ -175,9 +190,13 @@ impl Hy4Rank {
         shape.kv_blocks = kv_blocks;
         shape.dummy_block = kv_blocks as i32;
         shape.phys_dummy_block = phys as i32 - 1;
-        let rows = phys * block;
         let caches = (0..layers.len())
             .map(|l| {
+                let rows = if cfg.is_sparse(l) {
+                    phys * block
+                } else {
+                    windows.phys_blocks() * block
+                };
                 Ok(Cache {
                     latent: sess.alloc_zeroed(rows * LATENT as usize, stream)?,
                     scales: sess.alloc_zeroed(rows * LATENT as usize / 64 * 4, stream)?,
@@ -213,6 +232,8 @@ impl Hy4Rank {
                 step_tokens = tokens,
                 drafts = draft.as_ref().map_or(0, |d| d.steps),
                 places = plan.max_concurrency,
+                window_blocks = sizes.blocks,
+                snapshots,
                 "initialized Hy4.1-flash"
             );
         }
@@ -230,6 +251,7 @@ impl Hy4Rank {
             window_rope,
             caches,
             step_io,
+            windows,
             ngram,
             draft,
             s,

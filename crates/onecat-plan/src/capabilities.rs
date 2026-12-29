@@ -138,7 +138,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
-                has_non_gdn_recurrent_prefix_state: false,
+                has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: HY4_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
@@ -352,7 +352,7 @@ impl ModelConfig {
     #[inline]
     pub fn prefix_state_kind(&self) -> PrefixStateKind {
         match self.family {
-            ModelFamily::Gemma4 | ModelFamily::HyV4Flash => PrefixStateKind::None,
+            ModelFamily::Gemma4 => PrefixStateKind::None,
             ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 if self.num_gdn_layers() > 0 {
                     PrefixStateKind::Recurrent
@@ -361,7 +361,7 @@ impl ModelConfig {
                 }
             }
             ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => PrefixStateKind::Recurrent,
-            ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
+            ModelFamily::MuseGlimmer | ModelFamily::HyV4Flash => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
         }
     }

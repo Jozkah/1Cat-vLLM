@@ -28,6 +28,15 @@ use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE,
 const ONE_TRIP_ROWS: i32 = 20;
 const DIRECT_ROWS: usize = 40;
 
+/// A block table, the row of it that every token reads, and the block that stands for none.
+struct Places {
+    table: DevicePtr,
+    rows: DevicePtr,
+    stride: i32,
+    dummy: i32,
+    phys_dummy: i32,
+}
+
 impl Hy4Rank {
     pub(super) fn run_attention(
         &self,
@@ -177,6 +186,28 @@ impl Hy4Rank {
         comm.filter(|c| fits && c.has_nvlink_p2p())
     }
 
+    /// Which blocks the tokens of a pass have in the caches of a layer.
+    fn places(&self, w: &Attention, dims: GraphCaptureDims) -> Places {
+        let (io, shape, own) = (&self.step_io, &self.shape, &self.windows);
+        if w.sparse {
+            Places {
+                table: at(&io.d_block_table, 0),
+                rows: at(&io.d_token_to_seq, 0),
+                stride: dims.max_blocks_per_seq,
+                dummy: shape.dummy_block,
+                phys_dummy: shape.phys_dummy_block,
+            }
+        } else {
+            Places {
+                table: at(&own.table, 0),
+                rows: at(&own.rows, 0),
+                stride: own.stride as i32,
+                dummy: own.dummy_block,
+                phys_dummy: own.phys_dummy_block,
+            }
+        }
+    }
+
     /// What rotates the queries' rope part into place, and norms and stores the rows of the step's tokens.
     fn keep_rows(
         &self,
@@ -185,6 +216,7 @@ impl Hy4Rank {
         dims: GraphCaptureDims,
     ) -> OnecatMlaLatent576PrepDesc {
         let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
+        let of = self.places(w, dims);
         let rope = if w.sparse {
             &self.sparse_rope
         } else {
@@ -203,8 +235,8 @@ impl Hy4Rank {
             c_kv_scales_fp32: at_mut(&cache.scales, 0).as_typed_mut_ptr::<f32>(),
             k_rope_cache_fp16: cache.rope.as_mut_ptr(),
             cos_sin_cache: at(rope, 0).as_typed_ptr::<f32>(),
-            block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
-            token_to_seq: at(&io.d_token_to_seq, 0).as_typed_ptr::<i32>(),
+            block_table: of.table.as_typed_ptr::<i32>(),
+            token_to_seq: of.rows.as_typed_ptr::<i32>(),
             positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
             num_tokens: dims.num_tokens,
             num_q_heads: w.heads,
@@ -214,12 +246,12 @@ impl Hy4Rank {
             q_out_stride: ROW,
             q_out_offset: LATENT,
             max_position: shape.max_position,
-            max_blocks_per_seq: dims.max_blocks_per_seq,
+            max_blocks_per_seq: of.stride,
             block_size: shape.block,
             dcp_size: shape.dcp as i32,
             dcp_rank: shape.dcp_rank as i32,
-            virtual_dummy_block: shape.dummy_block,
-            phys_dummy_block: shape.phys_dummy_block,
+            virtual_dummy_block: of.dummy,
+            phys_dummy_block: of.phys_dummy,
             write_paged: 1,
             norm_eps: shape.eps,
             ..Default::default()
@@ -276,6 +308,7 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (s, shape, io) = (&self.s, &self.shape, &self.step_io);
+        let of = self.places(w, dims);
         let (total, heads, ranks) = (dims.num_tokens as usize, w.heads as usize, shape.dcp);
         let query = heads * ROW as usize;
         let value = heads * LATENT as usize;
@@ -299,8 +332,8 @@ impl Hy4Rank {
                 c_kv_cache_i8: at(&cache.latent, 0).as_typed_ptr::<i8>().cast(),
                 c_kv_scales_fp32: at(&cache.scales, 0).as_typed_ptr::<f32>(),
                 k_rope_cache_fp16: cache.rope.as_ptr(),
-                block_table: at(&io.d_block_table, 0).as_typed_ptr::<i32>(),
-                token_to_seq: at(&io.d_token_to_seq, first * 4).as_typed_ptr::<i32>(),
+                block_table: of.table.as_typed_ptr::<i32>(),
+                token_to_seq: of.rows.byte_add(first * 4).as_typed_ptr::<i32>(),
                 query_start_loc: at(&io.d_query_start_loc, 0).as_typed_ptr::<i32>(),
                 positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
                 topk_indices: list
@@ -314,13 +347,13 @@ impl Hy4Rank {
                 num_tokens: rows as i32,
                 token_offset: first as i32,
                 local_q_heads: w.heads,
-                max_blocks_per_seq: dims.max_blocks_per_seq,
+                max_blocks_per_seq: of.stride,
                 block_size: shape.block,
                 topk,
                 dcp_size: ranks as i32,
                 dcp_rank: shape.dcp_rank as i32,
-                virtual_dummy_block: shape.dummy_block,
-                phys_dummy_block: shape.phys_dummy_block,
+                virtual_dummy_block: of.dummy,
+                phys_dummy_block: of.phys_dummy,
                 softmax_scale: 1.0 / ((NOPE + ROPE) as f32).sqrt(),
                 ..Default::default()
             };

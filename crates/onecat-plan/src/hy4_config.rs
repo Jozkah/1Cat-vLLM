@@ -218,12 +218,76 @@ impl Hy4Config {
         self.kv_lora_rank + self.kv_lora_rank.div_ceil(64) * 4 + self.qk_rope_head_dim * 2
     }
 
-    /// Bytes that a token takes in the caches of all layers, before the ranks share out its blocks. A
-    /// sparse layer adds the index's token key in FP16 and the token's part of the pool's key, which is
-    /// INT8 with two scales.
+    /// Bytes that a token takes in the caches of the sparse layers, before the ranks share out its blocks:
+    /// a row, the index's token key in FP16 and the token's part of the pool's key, which is INT8 with two
+    /// scales.
     pub fn token_bytes(&self) -> usize {
         let key = self.index_head_dim * 2 + (self.index_head_dim + 8).div_ceil(self.index_pool);
-        self.sparse.len() * self.row_bytes() + self.sparse_layers() * key
+        self.sparse_layers() * (self.row_bytes() + key)
+    }
+
+    /// The same for the layers with a window, which keep a request's last tokens only.
+    pub fn window_token_bytes(&self) -> usize {
+        self.window_layers() * self.row_bytes()
+    }
+
+    /// Blocks of the layers with a window that a request or a snapshot holds at the most.
+    pub fn window_tail(&self, block: usize) -> usize {
+        (self.window + WINDOW_SLACK).div_ceil(block) + 2
+    }
+
+    /// Blocks of the layers with a window for `requests` at once, passes of `step` tokens and `snapshots`, so
+    /// that each of `ranks` can hold its part of the worst case.
+    pub fn window_blocks(
+        &self,
+        (block, ranks): (usize, usize),
+        (requests, step, snapshots): (usize, usize, usize),
+    ) -> usize {
+        let tail = self.window_tail(block);
+        let all = requests * (tail + 2) + step.div_ceil(block) + snapshots * tail;
+        all.next_multiple_of(ranks) + ranks * requests
+    }
+
+    /// Bytes of a rank for that many blocks, and for one that nobody reads.
+    pub fn window_bytes(&self, blocks: usize, (block, ranks): (usize, usize)) -> usize {
+        (blocks.div_ceil(ranks) + 1) * block * self.window_token_bytes()
+    }
+}
+
+/// Tokens behind the window that a request keeps, for a snapshot that ends a little before its last token.
+pub const WINDOW_SLACK: usize = 64;
+
+/// What the caches get of a rank's memory.
+pub(crate) struct Hy4Caches {
+    pub(crate) paged_bytes: u64,
+    pub(crate) window_bytes: u64,
+    pub(crate) block_bytes: u64,
+    pub(crate) snapshots: usize,
+}
+
+/// Shares `bytes` out: blocks for the layers with a window as many as `requests` at once, passes of `step`
+/// tokens and the snapshots of prefixes can need, the rest for the sparse layers, which keep every token.
+pub(crate) fn caches(
+    c: &Hy4Config,
+    (block, ranks): (usize, usize),
+    (requests, step): (usize, usize),
+    bytes: u64,
+    snapshots: impl FnOnce(u64, u64, u64) -> usize,
+) -> Hy4Caches {
+    let of = |n: usize| {
+        let blocks = c.window_blocks((block, ranks), (requests, step, n));
+        c.window_bytes(blocks, (block, ranks)) as u64
+    };
+    let block_bytes = (block * c.token_bytes()).div_ceil(ranks) as u64;
+    let of_snapshot =
+        (c.window_tail(block) * block * c.window_token_bytes()).div_ceil(ranks) as u64;
+    let snapshots = snapshots(of_snapshot, block_bytes, bytes.saturating_sub(of(0)));
+    let window_bytes = of(snapshots);
+    Hy4Caches {
+        paged_bytes: bytes.saturating_sub(window_bytes),
+        window_bytes,
+        block_bytes,
+        snapshots,
     }
 }
 
@@ -284,7 +348,30 @@ mod tests {
         let c = Hy4Config::from_json(&text(), &text(), 42);
         assert_eq!(c.row_bytes(), 512 + 8 * 4 + 64 * 2);
         // A key of 128 in FP16, a quarter of 128 bytes and two scales.
-        assert_eq!(c.token_bytes(), 42 * 672 + 12 * (256 + 34));
+        assert_eq!(c.token_bytes(), 12 * (672 + 256 + 34));
+        assert_eq!(c.window_token_bytes(), 30 * 672);
+    }
+
+    #[test]
+    fn snapshots_and_running_requests_have_their_window_blocks() {
+        let c = Hy4Config::from_json(&text(), &text(), 42);
+        // A window of 512, 64 tokens behind it, and a block cut at each end.
+        assert_eq!(c.window_tail(16), 38);
+        let caches = caches(&c, (16, 4), (8, 4096), 5 << 30, |of_snapshot, _, free| {
+            assert_eq!(of_snapshot, 38 * 16 * 30 * 672 / 4);
+            assert!(free < 5 << 30 && free > 4 << 30);
+            64
+        });
+        assert_eq!(caches.snapshots, 64);
+        assert_eq!(caches.paged_bytes + caches.window_bytes, 5 << 30);
+        assert_eq!(caches.block_bytes, 16 * 11_544 / 4);
+        // Room for more than twice the context that a row in all layers would leave.
+        let tokens = caches.paged_bytes / caches.block_bytes * 16;
+        let before = (5u64 << 30) / (16 * (11_544 + 20_160) / 4) * 16;
+        assert!(
+            tokens as f64 > 2.4 * before as f64,
+            "{tokens} against {before}"
+        );
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
 };
-pub use hy4_config::{Hy4Config, Hy4NgramConfig};
+pub use hy4_config::{Hy4Config, Hy4NgramConfig, WINDOW_SLACK};
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};

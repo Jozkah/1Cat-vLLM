@@ -13,9 +13,9 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{Comm, DeviceMutPtr, GraphCache, OnecatStream, Session};
 
+use crate::blocks::SpecRoundHelpers;
 use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
-use super::draft::state_places;
 use super::ffn::Flow;
 use super::ngram::Tokens;
 use super::{Hy4Rank, at, at_mut};
@@ -141,6 +141,8 @@ impl ModelRunner for Hy4Rank {
         if let Some(n) = &mut self.ngram {
             n.prepare(&Tokens::of(input), input.num_tokens as usize, stream)?;
         }
+        let rows = input.num_tokens as usize;
+        self.windows.send_step(&self.caches, input, rows, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -163,6 +165,7 @@ impl ModelRunner for Hy4Rank {
     ) -> Result<GraphCaptureDims> {
         let (dummy, block) = (self.shape.dummy_block, self.shape.block);
         let most = self.graph_most();
+        self.windows.send_nobody(bucket_size, stream)?;
         self.step_io
             .prepare_decode_graph_capture(bucket_size, dummy, block, 0, most, stream)
     }
@@ -177,6 +180,8 @@ impl ModelRunner for Hy4Rank {
         if let Some(n) = &mut self.ngram {
             n.prepare(&Tokens::of(input), bucket_size, stream)?;
         }
+        self.windows
+            .send_step(&self.caches, input, bucket_size, stream)?;
         let (dummy, block) = (self.shape.dummy_block, self.shape.block);
         self.step_io
             .prepare_decode_graph_replay(input, bucket_size, dummy, block, 0, |s| s, stream)
@@ -261,10 +266,38 @@ impl ModelRunner for Hy4Rank {
         self.shape.kv_blocks
     }
 
-    /// No state is kept beside the caches, so these places are only counted.
+    /// The state of a request is what the layers with a window hold of it.
     fn usable_gdn_slots(&self) -> usize {
-        let round = self.draft.as_ref().map(|d| (d.seqs, d.steps));
-        state_places(self.shape.places, round)
+        self.windows.running
+    }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.windows.snapshots
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {
+        for &(from, to) in copies {
+            self.windows.restore(from, to)?;
+        }
+        Ok(())
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {
+        for &(from, to) in copies {
+            self.windows.save(from, to, None)?;
+        }
+        Ok(())
+    }
+
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], _stream: OnecatStream) -> Result<()> {
+        for &(from, to, tokens) in saves {
+            self.windows.save(from, to, Some(tokens.max(0) as usize))?;
+        }
+        Ok(())
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        self.windows.release(slots);
     }
 
     fn accel_profile(&self) -> Option<&onecat_plan::AccelerationProfile> {
@@ -407,6 +440,9 @@ impl ModelRunner for Hy4Rank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        let k = sync.mtp_steps.max(0) as usize;
+        let taken = |s| SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
+        self.windows.end_round(taken)?;
         self.draft_sync(sync, stream)
     }
 }

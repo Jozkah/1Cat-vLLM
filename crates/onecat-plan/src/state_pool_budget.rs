@@ -383,6 +383,11 @@ pub fn estimate_prefix_state_slot_bytes(
                 (kind, slot, slot)
             }
         },
+        PrefixStateKind::SlidingWindow if model_cfg.family == ModelFamily::HyV4Flash => {
+            let (c, block) = (&model_cfg.hy4, config.block_size);
+            let slot = c.window_tail(block) * block * c.window_token_bytes();
+            (kind, slot.div_ceil(tp) as u64, 0)
+        }
         PrefixStateKind::SlidingWindow => {
             // Muse-Glimmer: 39/52 SWA-2048 main layers + optional DFlash2 SWA draft layers.
             let ring_on =

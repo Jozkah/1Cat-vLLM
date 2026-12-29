@@ -657,6 +657,8 @@ impl Hy4Rank {
             round, drafts, seqs, recorded, dummy, block, 0, most, stream,
         )?;
         let width = round.mtp_steps + 1;
+        let rows = (width as usize, seqs * width as usize);
+        self.windows.send_round(&self.caches, round, rows, stream)?;
         Ok(GraphCaptureDims {
             num_seqs: seqs as i32,
             num_tokens: seqs as i32 * width,
@@ -673,6 +675,7 @@ impl Hy4Rank {
     ) -> Result<GraphCaptureDims> {
         let width = self.draft.as_ref().map_or(1, |d| d.capture_steps + 1);
         let (dummy, block, most) = (self.shape.dummy_block, self.shape.block, self.graph_most());
+        self.windows.send_nobody(seqs * width, stream)?;
         self.step_io
             .prepare_verify_graph_capture(seqs, width, dummy, block, 0, most, stream)
     }

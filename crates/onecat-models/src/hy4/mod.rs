@@ -17,6 +17,8 @@ mod runner;
 mod short;
 mod sure;
 mod weights;
+mod window;
+mod windows;
 
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr};
 use onecat_plan::{AccelerationProfile, Hy4Config};
@@ -27,6 +29,7 @@ use crate::blocks::{StepDeviceStaging, UnifiedLmHead, VocabParallelEmbed};
 use draft::Drafter;
 use ngram::NgramHost;
 use weights::{Layer, Mix};
+use windows::Windows;
 
 /// Numbers of the latent and of the rope part of a cached row, and of a query head's two parts.
 const LATENT: i32 = 512;
@@ -67,8 +70,6 @@ struct Shape {
     max_context: i32,
     /// Tokens of the longest pass.
     step_rows: usize,
-    /// Requests at once.
-    places: usize,
 }
 
 /// A layer's caches. The index's part is there in the sparse layers only.
@@ -143,6 +144,7 @@ pub struct Hy4Rank {
     window_rope: DeviceBuffer,
     caches: Vec<Cache>,
     step_io: StepDeviceStaging,
+    windows: Windows,
     ngram: Option<NgramHost>,
     draft: Option<Drafter>,
     s: Scratch,
