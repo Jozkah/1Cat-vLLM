@@ -460,6 +460,8 @@ typedef struct OnecatMlaLatent576PrepDesc {
   int32_t phys_dummy_block;
   int32_t write_paged;             // 1: write DCP INT8 c_kv + FP16 k_rope
   int32_t direct_ring_write;       // 1: write win_ring directly
+  int32_t q_in_halves;             // 1: q_rope_in has the first numbers of all pairs, then the second
+                                   // ones, as q_rope_out, which can then be the same memory
   float norm_eps;
 } OnecatMlaLatent576PrepDesc;
 

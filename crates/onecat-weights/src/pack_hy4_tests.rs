@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::int8::in_int8;
 use super::*;
 use crate::gguf_dequant::{f16_to_f32, f32_to_f16};
 use crate::onecw_writer::OnecwFile;
+use crate::pack_qwen4::pack_qwen4_linear::ShardedTensor;
 
 const HIDDEN: usize = 64;
 const TP: usize = 4;

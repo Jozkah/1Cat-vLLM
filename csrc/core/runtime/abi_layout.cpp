@@ -1479,7 +1479,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, dcp_size), ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, dcp_rank),
     ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, virtual_dummy_block), ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, phys_dummy_block),
     ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, write_paged), ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, direct_ring_write),
-    ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, norm_eps),
+    ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, q_in_halves), ONECAT_ABI_FIELD(OnecatMlaLatent576PrepDesc, norm_eps),
     ONECAT_ABI_SIZE(OnecatMlaDcpLatent576AttnDesc),
     ONECAT_ABI_FIELD(OnecatMlaDcpLatent576AttnDesc, q_fp16), ONECAT_ABI_FIELD(OnecatMlaDcpLatent576AttnDesc, win_ring_fp16),
     ONECAT_ABI_FIELD(OnecatMlaDcpLatent576AttnDesc, kv_cur_fp16), ONECAT_ABI_FIELD(OnecatMlaDcpLatent576AttnDesc, c_kv_cache_i8),

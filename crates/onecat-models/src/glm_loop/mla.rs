@@ -114,6 +114,7 @@ impl GlmLoopRank {
                 phys_dummy_block: self.phys_dummy_kv_block,
                 write_paged: i32::from(!is_cycle1),
                 direct_ring_write,
+                q_in_halves: 0,
                 norm_eps: GLM_RMS_EPS,
             },
             self.aux_stream.raw(),

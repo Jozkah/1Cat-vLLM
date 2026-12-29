@@ -31,16 +31,23 @@ pub(super) struct Index {
     pub(super) head_weights: Dense,
 }
 
+/// The way from the query latent to the heads' queries.
+pub(super) enum Queries {
+    /// A matrix for all heads, then one of each head for the part without a rotation.
+    Twice { q_b: Dense, w_uk: DevicePtr },
+    /// Both in one, with the numbers to rotate in halves.
+    Whole(Dense),
+}
+
 pub(super) struct Attention {
     pub(super) heads: i32,
     /// Which of the two rotations it has.
     pub(super) sparse: bool,
     pub(super) q_a: Dense,
     pub(super) q_norm: DevicePtr,
-    pub(super) q_b: Dense,
+    pub(super) queries: Queries,
     pub(super) kv_a: Dense,
     pub(super) kv_norm: DevicePtr,
-    pub(super) w_uk: DevicePtr,
     pub(super) w_uv: DevicePtr,
     pub(super) sink: DevicePtr,
     pub(super) gate: Dense,
@@ -161,10 +168,16 @@ pub(super) fn attention(
         sparse,
         q_a: part("q_a_proj", c.q_lora_rank, hidden)?,
         q_norm: of("q_a_layernorm.weight", &[c.q_lora_rank])?,
-        q_b: part("q_b_proj", heads * per_head, c.q_lora_rank)?,
+        queries: if arena.has(&format!("{a}.q_whole.weight_int8")) {
+            Queries::Whole(part("q_whole", heads * row, c.q_lora_rank)?)
+        } else {
+            Queries::Twice {
+                q_b: part("q_b_proj", heads * per_head, c.q_lora_rank)?,
+                w_uk: of("w_uk.weight", &[heads, latent, nope])?,
+            }
+        },
         kv_a: part("kv_a_proj_with_mqa", row, hidden)?,
         kv_norm: of("kv_a_layernorm.weight", &[latent])?,
-        w_uk: of("w_uk.weight", &[heads, latent, nope])?,
         w_uv: of("w_uv.weight", &[heads, value, latent])?,
         sink: of("sink", &[heads])?,
         gate: part("out_gate", heads * value, hidden)?,

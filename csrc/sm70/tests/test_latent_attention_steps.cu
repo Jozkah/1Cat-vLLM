@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -43,6 +44,22 @@ void by_head(int m, int H, int from_step, int k, int n, int to_step) {
   ST(onecat_gemm_fp16_strided_batched(sess, &d, st)); const auto got = down(c, size_t(m) * H * to_step); double e = 0, s = 0;
   for (int i = 0; i < m; ++i) for (int h = 0; h < H; ++h) for (int j = 0; j < n; j += 3) { double v = 0; for (int x = 0; x < k; ++x) v += double(__half2float(a[(size_t(i) * H + h) * from_step + x])) * __half2float(b[(size_t(h) * n + j) * k + x]); const double u = __half2float(got[(size_t(i) * H + h) * to_step + j]); e += (u - v) * (u - v); s += v * v; }
   check(std::sqrt(e / s) < 2e-3, "product by head, rows, heads, outputs", m, H, n, std::sqrt(e / s));
+}
+
+// Queries whose rotated part comes in halves and is turned where it is, against the same in pairs.
+void in_halves(int rows, int H) {
+  const auto q = noise(size_t(rows) * H * 256, 1.f, 21), raw = noise(size_t(rows) * 576, 1.f, 22), norm = noise(512, 1.f, 23);
+  std::vector<half> whole(size_t(rows) * H * 576); std::vector<float> cs(size_t(POS) * 64); std::vector<int> pos(rows);
+  for (int p = 0; p < POS; ++p) for (int i = 0; i < 32; ++i) { const double a = p * std::pow(1e4, -i / 32.0); cs[size_t(p) * 64 + i] = float(std::cos(a)); cs[size_t(p) * 64 + 32 + i] = float(std::sin(a)); }
+  for (int i = 0; i < rows; ++i) pos[i] = 17 * i + 3;
+  for (size_t h = 0; h < size_t(rows) * H; ++h) for (int i = 0; i < 32; ++i) { whole[h * 576 + 512 + i] = q[h * 256 + 192 + 2 * i]; whole[h * 576 + 544 + i] = q[h * 256 + 193 + 2 * i]; }
+  half *pairs = up(q), *out = up(std::vector<half>(whole.size())), *here = up(whole);
+  OnecatMlaLatent576PrepDesc p{}; p.kv_a_raw_fp16 = up(raw); p.kv_norm_w_fp16 = up(norm); p.cos_sin_cache = up(cs); p.positions = up(pos); p.max_position = POS; p.num_tokens = rows; p.num_q_heads = H; p.q_out_stride = 576; p.q_out_offset = 512; p.dcp_size = 1; p.norm_eps = 1e-5f;
+  p.q_rope_in_fp16 = pairs; p.q_rope_out_fp16 = out; p.q_in_stride = 256; p.q_in_offset = 192; ST(onecat_attn_mla_latent576_prep_fp16(&p, st));
+  p.q_rope_in_fp16 = p.q_rope_out_fp16 = here; p.q_in_stride = 576; p.q_in_offset = 512; p.q_in_halves = 1; ST(onecat_attn_mla_latent576_prep_fp16(&p, st));
+  const auto a = down(out, whole.size()), b = down(here, whole.size()); int wrong = 0;
+  for (size_t h = 0; h < size_t(rows) * H; ++h) wrong += std::memcmp(&a[h * 576 + 512], &b[h * 576 + 512], 128) != 0;
+  check(wrong == 0, "queries turned in place, rows, heads", rows, H, 0, wrong);
 }
 
 // `rows` tokens after `before` cached ones; lists of the last `topk`.
@@ -85,6 +102,7 @@ int main() {
   ST(onecat_session_create(0, &sess)); ST(onecat_stream_create(sess, 0, &st)); OK(cudaSetDevice(0));
   for (int m : {1, 5, 9, 40}) { product(m, 1024, 3072); product(m, 576, 3072); product(m, 2048, 1024); product(m, 4096, 1024); product(m, 2048, 3072); product(m, 4096, 3072); product(m, 3072, 2048); product(m, 3072, 4096); product(m, 3072, 1536); product(m, 16, 3072); }
   for (int m : {1, 5, 40}) for (int H : {8, 16}) { by_head(m, H, 256, 192, 512, 576); by_head(m, H, 512, 512, 256, 256); }
+  for (int m : {1, 5, 40}) for (int H : {8, 16}) in_halves(m, H);
   std::puts("-- without rope"); attention(8, 0, 5, 512, false); std::puts("-- without sink"); attention(8, 0, 5, 512, true, false); std::puts("-- rope only"); attention(8, 0, 5, 512, true, true, false); std::puts("-- one token"); attention(8, 0, 1, 512); std::puts("-- all");
   for (int H : {8, 16}) { attention(H, 0, 5, 512); attention(H, 0, 5, 2048); attention(H, 700, 1, 512); attention(H, 700, 3, 2048); attention(H, 60, 40, 512); attention(H, 900, 100, 512); }
   std::puts(fails ? "FAILED" : "PASSED"); return fails != 0;

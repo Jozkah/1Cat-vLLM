@@ -9369,6 +9369,7 @@ pub struct OnecatMlaLatent576PrepDesc {
     pub phys_dummy_block: i32,
     pub write_paged: i32,
     pub direct_ring_write: i32,
+    pub q_in_halves: i32,
     pub norm_eps: f32,
 }
 
@@ -9405,6 +9406,7 @@ impl Default for OnecatMlaLatent576PrepDesc {
             phys_dummy_block: 0,
             write_paged: 0,
             direct_ring_write: 0,
+            q_in_halves: 0,
             norm_eps: 1e-5,
         }
     }

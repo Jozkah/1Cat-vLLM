@@ -13304,6 +13304,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatMlaLatent576PrepDesc",
+        Some("q_in_halves"),
+        offset_of!(ffi::OnecatMlaLatent576PrepDesc, q_in_halves),
+    ),
+    (
+        "OnecatMlaLatent576PrepDesc",
         Some("norm_eps"),
         offset_of!(ffi::OnecatMlaLatent576PrepDesc, norm_eps),
     ),

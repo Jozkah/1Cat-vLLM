@@ -20,7 +20,7 @@ use crate::blocks::require_comm;
 use super::dense::Dense;
 use super::ffn::Flow;
 use super::short::{self, As};
-use super::weights::{Attention, Layer};
+use super::weights::{Attention, Layer, Queries};
 use super::{Cache, EXCHANGE_ROWS, Hy4Rank, LATENT, NOPE, ROPE, ROW, TOPK, VALUE, at, at_mut};
 
 /// Up to so many tokens the queries, the reading and the sums go in one trip, and from so many on a
@@ -91,20 +91,25 @@ impl Hy4Rank {
             stream,
         )?;
         // Those of the normed query latent.
-        let mut ways = vec![(&w.q_b, at_mut(&s.heads, 0), As::Fp16)];
+        let mut ways = vec![match &w.queries {
+            Queries::Twice { q_b, .. } => (q_b, at_mut(&s.heads, 0), As::Fp16),
+            Queries::Whole(whole) => (whole, at_mut(&s.queries, 0), As::Fp16),
+        }];
         if let Some(index) = &w.index {
             ways.push((&index.query, at_mut(&s.index_query, 0), As::Fp16));
         }
         self.products(sess, at(&s.q_latent, 0), &ways, rows, stream)?;
         self.keep_rows(w, cache, dims, stream)?;
-        self.by_head(
-            sess,
-            (at(&s.heads, 0), NOPE + ROPE, NOPE),
-            w.w_uk,
-            (at_mut(&s.queries, 0), ROW, LATENT),
-            (w.heads, rows),
-            stream,
-        )?;
+        if let Queries::Twice { w_uk, .. } = w.queries {
+            self.by_head(
+                sess,
+                (at(&s.heads, 0), NOPE + ROPE, NOPE),
+                w_uk,
+                (at_mut(&s.queries, 0), ROW, LATENT),
+                (w.heads, rows),
+                stream,
+            )?;
+        }
 
         let list = match (given, &w.index, &cache.index) {
             (Some(list), _, _) => list,
@@ -168,9 +173,13 @@ impl Hy4Rank {
         } else {
             &self.window_rope
         };
+        let (given, stride, offset, halves) = match w.queries {
+            Queries::Twice { .. } => (&s.heads, NOPE + ROPE, NOPE, 0),
+            Queries::Whole(_) => (&s.queries, ROW, LATENT, 1),
+        };
         ops_mla::attn_mla_latent576_prep_fp16(
             &OnecatMlaLatent576PrepDesc {
-                q_rope_in_fp16: s.heads.as_ptr(),
+                q_rope_in_fp16: given.as_ptr(),
                 q_rope_out_fp16: s.queries.as_mut_ptr(),
                 kv_a_raw_fp16: s.kv.as_ptr(),
                 kv_norm_w_fp16: w.kv_norm.as_ptr(),
@@ -183,8 +192,9 @@ impl Hy4Rank {
                 positions: at(&io.d_positions, 0).as_typed_ptr::<i32>(),
                 num_tokens: dims.num_tokens,
                 num_q_heads: w.heads,
-                q_in_stride: NOPE + ROPE,
-                q_in_offset: NOPE,
+                q_in_stride: stride,
+                q_in_offset: offset,
+                q_in_halves: halves,
                 q_out_stride: ROW,
                 q_out_offset: LATENT,
                 max_position: shape.max_position,

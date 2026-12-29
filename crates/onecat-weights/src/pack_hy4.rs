@@ -15,20 +15,22 @@ use tracing::info;
 
 use crate::auto_pack::PackSummary;
 use crate::pack_dsv41_layers::{
-    PreparedRepEntry, PreparedShardedEntry, emit_rep_bytes, finalize_and_verify,
-    prepare_rep_fp16_entry, prepare_rep_fp32_entry, write_sharded_entries_parallel,
+    PreparedRepEntry, PreparedShardedEntry, finalize_and_verify, prepare_rep_fp16_entry,
+    prepare_rep_fp32_entry, write_sharded_entries_parallel,
 };
-use crate::pack_qwen4::pack_qwen4_linear::{ShardedTensor, write_sharded_tensor};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
 use crate::pack_qwen4_aux::{
     append_col_split_tp, packer_threads, parallel_bytes_to_fp16, row_slice_bytes,
     write_ranks_parallel,
 };
-use crate::quantize_int8::quantize_int8;
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_f32_raw, copy_support_files_with_compat,
 };
+
+#[path = "pack_hy4_int8.rs"]
+mod int8;
+use int8::{DRAFT_HEAD, emit_replicated, emit_sharded, goes_in_int8};
 
 #[derive(Debug, Clone)]
 pub struct Hy4PackOptions {
@@ -503,109 +505,6 @@ fn rep_fp32(name: String, shape: Vec<usize>, v: &[f32]) -> PreparedRepEntry {
         layout: "row_major",
         shape: dims(shape),
     }
-}
-
-const DRAFT_HEAD: &str = "draft.head.weight";
-
-/// The large matrices outside of the experts. The router stays as it is: it decides which experts run.
-const DENSE: [&str; 15] = [
-    ".self_attn.q_a_proj.weight",
-    ".self_attn.kv_a_proj_with_mqa.weight",
-    ".self_attn.q_b_proj.weight",
-    ".self_attn.out_gate.weight",
-    ".self_attn.o_proj.weight",
-    ".indexer.query.weight",
-    ".mlp.expert_in.weight",
-    ".mlp.expert_out.weight",
-    ".gate_up_proj.weight",
-    ".down_proj.weight",
-    ".ngram.kv.weight",
-    DRAFT_HEAD,
-    "draft.fuse.proj.weight",
-    "draft.correct.hidden.weight",
-    "draft.correct.token.weight",
-];
-
-/// Whether a matrix goes into INT8: it is one of the large ones and has a shape that the kernels take.
-fn goes_in_int8(bits: u8, name: &str, shape: &[i64]) -> bool {
-    let fits = matches!(shape, [rows, cols] if rows % 32 == 0 && cols % 128 == 0);
-    bits == 8 && fits && DENSE.iter().any(|end| name.ends_with(end))
-}
-
-/// Codes and scales in place of a matrix in FP16.
-fn in_int8(e: PreparedShardedEntry) -> Result<[ShardedTensor; 2]> {
-    let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
-    let parts = e
-        .per_rank
-        .iter()
-        .map(|p| quantize_int8(p, rows, cols))
-        .collect::<Result<Vec<_>>>()?;
-    let (codes, scales) = parts.into_iter().map(|q| (q.codes, q.scales)).unzip();
-    let tensor = |end: &str, dtype, shape: [usize; 2], per_rank| ShardedTensor {
-        canon: format!("{}_{end}", e.name),
-        dtype,
-        layout: "row_major",
-        global_scale: 1.0,
-        shape: vec![shape[0] as i64, shape[1] as i64],
-        per_rank,
-    };
-    Ok([
-        tensor("int8", "uint8", [rows, cols], codes),
-        tensor("int8_scale", "fp16", [cols / 128, rows], scales),
-    ])
-}
-
-/// What every rank holds, the large matrices in INT8 if asked for.
-fn emit_replicated(
-    writers: &mut [StreamingOnecwWriter],
-    entries: Vec<PreparedRepEntry>,
-    bits: u8,
-) -> Result<()> {
-    for e in entries {
-        let mut parts = vec![e];
-        if goes_in_int8(bits, &parts[0].name, &parts[0].shape) {
-            let e = parts.remove(0);
-            let (rows, cols) = (e.shape[0] as usize, e.shape[1] as usize);
-            let q = quantize_int8(&e.bytes, rows, cols)?;
-            let name = |end: &str| format!("{}_{end}", e.name);
-            parts.push(PreparedRepEntry {
-                name: name("int8"),
-                bytes: q.codes,
-                dtype: "uint8",
-                layout: "row_major",
-                shape: e.shape,
-            });
-            parts.push(rep_fp16(
-                name("int8_scale"),
-                vec![cols / 128, rows],
-                q.scales,
-            ));
-        }
-        for e in parts {
-            emit_rep_bytes(
-                writers, &e.name, &e.bytes, e.dtype, e.layout, e.shape, false,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Every rank's part, the large matrices in INT8 if asked for.
-fn emit_sharded(
-    writers: &mut [StreamingOnecwWriter],
-    entries: Vec<PreparedShardedEntry>,
-    bits: u8,
-) -> Result<()> {
-    let (small, whole): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|e| goes_in_int8(bits, &e.name, &e.shape));
-    write_sharded_entries_parallel(writers, &whole, false)?;
-    for e in small {
-        for t in in_int8(e)? {
-            write_sharded_tensor(writers, &t)?;
-        }
-    }
-    Ok(())
 }
 
 /// Writes `ngram.json`: for every layer with a table where its rows start and what it hashes with, and

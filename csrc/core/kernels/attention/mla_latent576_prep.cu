@@ -50,7 +50,7 @@ __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
     int32_t max_blocks_per_seq, int32_t block_size, int32_t win_ring_len,
     int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block, int32_t write_paged,
-    int32_t direct_ring_write, float norm_eps) {
+    int32_t direct_ring_write, int32_t q_in_halves, float norm_eps) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t y_blk = static_cast<int32_t>(blockIdx.y);
@@ -78,8 +78,8 @@ __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
         q_rope_out +
         (static_cast<int64_t>(tok) * num_q_heads + h) * q_out_stride +
         q_out_offset;
-    const float a = __half2float(__ldg(qin + lane * 2));
-    const float b = __half2float(__ldg(qin + lane * 2 + 1));
+    const float a = __half2float(q_in_halves ? qin[lane] : __ldg(qin + lane * 2));
+    const float b = __half2float(q_in_halves ? qin[32 + lane] : __ldg(qin + lane * 2 + 1));
     qout[lane] = __float2half_rn(a * c - b * s);
     qout[32 + lane] = __float2half_rn(b * c + a * s);
     return;
@@ -257,7 +257,7 @@ OnecatStatus onecat_attn_mla_latent576_prep_fp16(
       desc->max_blocks_per_seq, desc->block_size, desc->win_ring_len,
       dcp_size - 1, m576_pow2_shift(dcp_size), desc->dcp_rank,
       desc->virtual_dummy_block, desc->phys_dummy_block, desc->write_paged,
-      desc->direct_ring_write, desc->norm_eps);
+      desc->direct_ring_write, desc->q_in_halves, desc->norm_eps);
   return check_kernel_launch("onecat_attn_mla_latent576_prep_fp16");
 }
 
