@@ -35,7 +35,7 @@ __global__ __launch_bounds__(256, 4) void mla_latent576_prep_fp16_kernel(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const int32_t rp = min(max(__ldg(keep.positions + tok), 0), keep.max_position - 1);
+  const int32_t rp = min(max(__ldg(keep.rope_rows + tok), 0), keep.max_position - 1);
   const float* cs = keep.cos_sin_cache + static_cast<int64_t>(rp) * 64;
 
   // Q rope blocks (8 warps = 8 heads per CTA, interleaved -> half-split [0..32, 32..64]).
@@ -148,6 +148,7 @@ OnecatStatus onecat_attn_mla_latent576_prep_fp16(
                   desc->token_to_seq,
                   desc->state_slots,
                   desc->positions,
+                  desc->rope_rows != nullptr ? desc->rope_rows : desc->positions,
                   desc->max_position,
                   desc->max_blocks_per_seq,
                   desc->block_size,

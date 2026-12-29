@@ -589,6 +589,18 @@ impl VisionModelMetadata {
                 meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
                 return meta;
             }
+            if meta.arch == VisionArch::Hy4 {
+                use crate::hy4_vit as hy4;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id =
+                    tok_id("image_start_token_id").unwrap_or(hy4::HY4_IMAGE_START_TOKEN_ID);
+                meta.vision_end_token_id =
+                    tok_id("image_end_token_id").unwrap_or(hy4::HY4_IMAGE_END_TOKEN_ID);
+                meta.image_token_id = tok_id("image_token_id").unwrap_or(hy4::HY4_IMAGE_TOKEN_ID);
+                meta.min_pixels = hy4::HY4_MIN_PIXELS;
+                meta.max_pixels = hy4::HY4_MAX_PIXELS;
+                return meta;
+            }
             if meta.arch == VisionArch::DeepSeekVl {
                 meta.temporal_patch_size = 1;
                 meta.vision_start_token_id = tok_id("vision_start_token_id").unwrap_or(-1);

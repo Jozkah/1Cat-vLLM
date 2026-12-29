@@ -20,6 +20,8 @@ use crate::blocks::{
 use super::alone::Alone;
 use super::draft::{Drafter, MOST_SEQS, state_places};
 use super::ngram::NgramHost;
+use super::pictures::Pictures;
+use super::turns::Turns;
 use super::weights;
 use super::windows::{WindowSizes, Windows};
 use super::{
@@ -92,7 +94,8 @@ impl Hy4Rank {
         let final_norm = weights::tensor(&arena, "norm.weight", &[hidden])?;
 
         let rope = |theta: f64| -> Result<_> {
-            let cache = sess.alloc_buffer(max_position * ROPE as usize * 4)?;
+            let rows = max_position + Turns::behind(tokens);
+            let cache = sess.alloc_zeroed(rows * ROPE as usize * 4, stream)?;
             let to = DeviceMutPtr::from_buf(&cache);
             ops_attn::rope_init_fp64_cache(to, max_position as i32, ROPE, theta, 1.0, stream)?;
             Ok(cache)
@@ -143,6 +146,8 @@ impl Hy4Rank {
             step_rows: tokens,
         };
         let s = scratch(sess, model, &shape, tokens, max_batch, stream)?;
+        let room = [s.streams.len(), s.queries.len()];
+        let pictures = Pictures::load(sess, arena.pack_dir(), (rank, tp), room, stream)?;
         let draft = Drafter::open(sess, &arena, model, (tp, steps, max_batch), stream)?;
         ops_mem::stream_sync(stream)?;
 
@@ -216,6 +221,9 @@ impl Hy4Rank {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let text = (max_position, tokens);
+        let slots = (kv_blocks + 1, block);
+        let turns = Turns::new(sess, text, cfg.index_pool, slots, stream)?;
         let ngram = if cfg.ngram.layers.is_empty() {
             None
         } else {
@@ -255,6 +263,8 @@ impl Hy4Rank {
             step_io,
             windows,
             alone,
+            turns,
+            pictures,
             ngram,
             draft,
             left_states: Vec::new(),

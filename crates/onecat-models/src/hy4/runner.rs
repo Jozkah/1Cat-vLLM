@@ -21,19 +21,11 @@ use super::ngram::Tokens;
 use super::{Hy4Rank, at, at_mut};
 
 impl Hy4Rank {
-    fn embed(&self, comm: Option<&Comm>, rows: i32, stream: OnecatStream) -> Result<()> {
-        let s = &self.s;
+    /// The embedded words of the pass in `s.out`.
+    fn words(&self, comm: Option<&Comm>, rows: i32, stream: OnecatStream) -> Result<()> {
         let ids = at(&self.step_io.d_token_ids, 0);
         self.embed
-            .lookup(comm, ids, at_mut(&s.out, 0), rows, stream)?;
-        ops_mhc::hc_init_fp32(
-            at(&s.out, 0),
-            at_mut(&s.streams, 0),
-            at_mut(&s.pre, 0),
-            rows,
-            self.shape.hidden,
-            stream,
-        )
+            .lookup(comm, ids, at_mut(&self.s.out, 0), rows, stream)
     }
 
     /// Logits of the rows in `wanted`, or of all.
@@ -96,8 +88,27 @@ impl Hy4Rank {
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
-        let rows = dims.num_tokens;
-        self.embed(comm, rows, stream)?;
+        self.words(comm, dims.num_tokens, stream)?;
+        self.pass_of_words(sess, comm, dims, logit_token_indices, stream)
+    }
+
+    fn pass_of_words(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        let (rows, s) = (dims.num_tokens, &self.s);
+        ops_mhc::hc_init_fp32(
+            at(&s.out, 0),
+            at_mut(&s.streams, 0),
+            at_mut(&s.pre, 0),
+            rows,
+            self.shape.hidden,
+            stream,
+        )?;
         let window = self.cfg.window as i32;
         ops_mla::attn_recent_positions(
             at(&self.step_io.d_positions, 0),
@@ -124,6 +135,26 @@ impl Hy4Rank {
         self.head(sess, &mut flow, rows, logit_token_indices, stream)
     }
 
+    fn send_turns(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
+        let (stands, less) = (input.mrope_positions.as_deref(), &input.rope_pos_deltas);
+        self.turn(&Tokens::of(input), stands, less, stream)
+    }
+
+    /// Sends the rows of the rotation tables for the tokens of a pass.
+    pub(super) fn turn(
+        &mut self,
+        step: &Tokens,
+        stands: Option<&[[i32; 3]]>,
+        less: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let tables = [
+            (&self.sparse_rope, self.cfg.sparse_theta),
+            (&self.window_rope, self.cfg.window_theta),
+        ];
+        self.turns.send(step, stands, less, tables, stream)
+    }
+
     /// The longest cached context that a recorded graph takes.
     pub(super) fn graph_most(&self) -> i32 {
         let cached = self.shape.kv_blocks * self.shape.block as usize;
@@ -144,6 +175,8 @@ impl ModelRunner for Hy4Rank {
         self.follow_step(input, stream)?;
         let rows = input.num_tokens as usize;
         self.windows.send_step(&self.caches, input, rows, stream)?;
+        self.show(&input.vision_inputs)?;
+        self.send_turns(input, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -155,7 +188,13 @@ impl ModelRunner for Hy4Rank {
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
-        self.pass(sess, comm, dims, logit_token_indices, stream)
+        self.words(comm, dims.num_tokens, stream)?;
+        self.paint(sess, comm, dims.num_tokens, stream)?;
+        self.pass_of_words(sess, comm, dims, logit_token_indices, stream)
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.pictures.is_some()
     }
 
     fn prepare_graph_capture(
@@ -184,6 +223,7 @@ impl ModelRunner for Hy4Rank {
         }
         self.windows
             .send_step(&self.caches, input, bucket_size, stream)?;
+        self.send_turns(input, stream)?;
         let (dummy, block) = (self.shape.dummy_block, self.shape.block);
         self.step_io
             .prepare_decode_graph_replay(input, bucket_size, dummy, block, 0, |s| s, stream)

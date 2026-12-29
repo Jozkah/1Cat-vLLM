@@ -13224,6 +13224,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatMlaLatent576PrepDesc",
+        Some("rope_rows"),
+        offset_of!(ffi::OnecatMlaLatent576PrepDesc, rope_rows),
+    ),
+    (
+        "OnecatMlaLatent576PrepDesc",
         Some("num_tokens"),
         offset_of!(ffi::OnecatMlaLatent576PrepDesc, num_tokens),
     ),
@@ -13751,6 +13756,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatPooledIndexKeysDesc",
         Some("positions"),
         offset_of!(ffi::OnecatPooledIndexKeysDesc, positions),
+    ),
+    (
+        "OnecatPooledIndexKeysDesc",
+        Some("first_rows"),
+        offset_of!(ffi::OnecatPooledIndexKeysDesc, first_rows),
     ),
     (
         "OnecatPooledIndexKeysDesc",

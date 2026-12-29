@@ -112,7 +112,7 @@ pub fn ensure_muse_glimmer_vision_pack(
     Ok(dir)
 }
 
-fn cfg_usize(v: &Value, key: &str) -> Result<usize> {
+pub(crate) fn cfg_usize(v: &Value, key: &str) -> Result<usize> {
     v.get(key)
         .and_then(Value::as_u64)
         .map(|x| x as usize)
@@ -211,18 +211,18 @@ fn meta_from_config(root: &Value, tp: usize) -> Result<MuseGlimmerVisionMeta> {
 }
 
 /// Row-major f32 matrix read back from the checkpoint.
-struct Mat {
-    rows: usize,
-    cols: usize,
-    v: Vec<f32>,
+pub(crate) struct Mat {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) v: Vec<f32>,
 }
 
 impl Mat {
-    fn rows(&self, start: usize, count: usize) -> Vec<f32> {
+    pub(crate) fn rows(&self, start: usize, count: usize) -> Vec<f32> {
         self.v[start * self.cols..(start + count) * self.cols].to_vec()
     }
 
-    fn cols(&self, start: usize, count: usize) -> Vec<f32> {
+    pub(crate) fn cols(&self, start: usize, count: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.rows * count);
         for r in 0..self.rows {
             out.extend_from_slice(&self.v[r * self.cols + start..r * self.cols + start + count]);
@@ -241,7 +241,7 @@ fn shape2(src: &SafetensorsSource, key: &str) -> Result<(usize, usize)> {
     Ok((m.shape[0], m.shape[1]))
 }
 
-fn read_f32(src: &SafetensorsSource, key: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_f32(src: &SafetensorsSource, key: &str) -> Result<Vec<f32>> {
     let m = src
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("missing '{key}'"))?;
@@ -254,7 +254,7 @@ fn read_f32(src: &SafetensorsSource, key: &str) -> Result<Vec<f32>> {
 
 /// Dequantizes one vision linear (`MXFP8` with `weight_scale_inv` E8M0 group-32 scales, `NVFP4`
 /// ModelOpt with `weight_scale` + `weight_scale_2`, or a plain BF16/FP16/FP32 weight).
-fn read_linear(src: &SafetensorsSource, prefix: &str) -> Result<Mat> {
+pub(crate) fn read_linear(src: &SafetensorsSource, prefix: &str) -> Result<Mat> {
     let wkey = format!("{prefix}.weight");
     let (rows, stored_cols) = shape2(src, &wkey)?;
     let inv_key = format!("{prefix}.weight_scale_inv");
@@ -331,7 +331,12 @@ fn check_finite_fp16(name: &str, v: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn add_rep(ws: &mut [OnecwWriter], name: &str, v: &[f32], shape: Vec<i64>) -> Result<()> {
+pub(crate) fn add_rep(
+    ws: &mut [OnecwWriter],
+    name: &str,
+    v: &[f32],
+    shape: Vec<i64>,
+) -> Result<()> {
     check_finite_fp16(name, v)?;
     let bytes = to_fp16(v);
     for w in ws.iter_mut() {
@@ -351,7 +356,7 @@ fn add_rep(ws: &mut [OnecwWriter], name: &str, v: &[f32], shape: Vec<i64>) -> Re
     Ok(())
 }
 
-fn add_shard(w: &mut OnecwWriter, name: &str, v: &[f32], shape: Vec<i64>) -> Result<()> {
+pub(crate) fn add_shard(w: &mut OnecwWriter, name: &str, v: &[f32], shape: Vec<i64>) -> Result<()> {
     check_finite_fp16(name, v)?;
     let bytes = to_fp16(v);
     w.add_tensor(

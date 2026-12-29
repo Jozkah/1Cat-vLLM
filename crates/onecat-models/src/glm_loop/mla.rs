@@ -98,6 +98,7 @@ impl GlmLoopRank {
                     .as_typed_ptr::<i32>(),
                 state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                rope_rows: std::ptr::null(),
                 num_tokens,
                 num_q_heads: self.local_q_heads,
                 q_in_stride: GLM_QK_NOPE_DIM + GLM_ROPE_DIM,

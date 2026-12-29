@@ -151,6 +151,14 @@ pub(crate) fn resolve_model_and_pack(
                 tracing::warn!(error = %e, "Muse-Glimmer vision sidecar could not be packed; pictures are refused");
             }
         }
+        use onecat_weights::pack_hy4_vision as hyv;
+        if pp <= 1
+            && mgv::vision_switched_on()
+            && hyv::hy4_has_vision(model)
+            && let Err(e) = hyv::ensure_hy4_vision_pack(model, &resolved_pack, tp.max(1))
+        {
+            tracing::warn!(error = %e, "Hy4's picture encoder could not be packed; pictures are refused");
+        }
     }
     let effective_model_dir = if model.is_dir() && model.join("config.json").is_file() {
         model.to_path_buf()

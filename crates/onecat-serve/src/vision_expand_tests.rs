@@ -235,3 +235,50 @@ fn literal_media_and_user_control_tokens_encode_as_ordinary_text() {
     assert!(!joined_normal.contains('\u{FDD3}'));
     assert!(!joined_normal.contains('\u{FDD4}'));
 }
+
+/// Hy4 reads a token of its own at the end of every line of a picture, and the text behind a picture goes
+/// on after the longer of its sides.
+#[test]
+fn a_picture_for_hy4_has_an_end_to_every_line() {
+    use crate::vision_input::{DecodedMedia, VisionPixelBounds, expand_media_prompt_with};
+
+    let meta = VisionModelMetadata {
+        arch: VisionArch::Hy4,
+        temporal_patch_size: 1,
+        min_pixels: 64 * 64,
+        max_pixels: 2048 * 2048,
+        vision_start_token_id: 7,
+        vision_end_token_id: 8,
+        image_token_id: 9,
+        ..VisionModelMetadata::default()
+    };
+    let lay_out = |width, height, bounds| {
+        let media = vec![DecodedMedia::Image {
+            image: RgbImage::solid(width, height, [1, 2, 3]).unwrap(),
+            bounds: VisionPixelBounds::default(),
+        }];
+        let text = format!("a{VISION_PLACEHOLDER}b");
+        expand_media_prompt_with(&text, media, &meta, bounds, |_| Ok(vec![1])).unwrap()
+    };
+    let prompt = lay_out(100, 60, VisionPixelBounds::default());
+    // 96 x 64 pixels are two lines of three squares.
+    let mut want = vec![1, 7];
+    want.extend([9; 8]);
+    want.extend([8, 1]);
+    assert_eq!(prompt.prompt_tokens, want);
+    let picture = &prompt.vision_images[0];
+    assert_eq!((picture.image.width, picture.image.height), (96, 64));
+    assert_eq!((picture.token_offset, picture.num_vision_tokens), (2, 8));
+    let stands = &prompt.mrope_positions;
+    assert_eq!(stands[2..6], [[2, 2, 2], [2, 2, 3], [2, 2, 4], [2, 2, 5]]);
+    assert_eq!(stands[9..], [[2, 3, 5], [6, 6, 6], [7, 7, 7]]);
+    assert_eq!(prompt.mrope_position_delta, 8 - 12);
+
+    // No request gets more than the encoder's table of places has.
+    let most = VisionPixelBounds {
+        min_pixels: None,
+        max_pixels: Some(4096 * 4096),
+    };
+    let prompt = lay_out(4000, 4000, most);
+    assert_eq!(prompt.vision_images[0].num_vision_tokens, 64 * 65);
+}

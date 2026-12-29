@@ -104,6 +104,8 @@ void correctness() {
 
   Buf<half> norm(w.norm), value(w.value), gate(w.gate), bias(w.bias), pnorm(w.pnorm);
   Buf<float> cs(w.cs); Buf<int> bt(table);
+  std::vector<float> turned(w.cs.size()); for (int p = 0; p < POS; ++p) std::copy_n(&w.cs[size_t(p) * 64], 64, &turned[size_t(POS - 1 - p) * 64]);
+  Buf<float> back(turned);  // The same table from its end, for every other step.
   std::vector<Buf<half>*> tk; std::vector<Buf<int8_t>*> pk; std::vector<Buf<float>*> ps;
   for (int r = 0; r < R; ++r) { tk.push_back(new Buf<half>(size_t(VB / R) * B * D)); pk.push_back(new Buf<int8_t>(size_t(VB / R) * (B / P) * D)); ps.push_back(new Buf<float>(size_t(VB / R) * (B / P) * 2)); }
   std::vector<int> now(S, 0);
@@ -112,6 +114,8 @@ void correctness() {
     const auto& rows = steps[step]; const int M = int(rows.size());
     std::vector<int> t2s(M), pos(M); for (int i = 0; i < M; ++i) { t2s[i] = rows[i].seq; pos[i] = rows[i].pos; if (rows[i].seq >= 0) now[rows[i].seq] = rows[i].pos + 1; }
     const auto raw = noise(size_t(M) * D, 2.f, 100 + step), q = noise(size_t(M) * H * D, 1.f, 200 + step), hw = noise(size_t(M) * H, 1.f, 300 + step);
+    const bool moved = step % 2 == 1; std::vector<int> from_end(M), first(M); for (int i = 0; i < M; ++i) { from_end[i] = POS - 1 - pos[i]; first[i] = from_end[i] + P - 1; }
+    Buf<int> d_turn(from_end), d_first(first); const float* table_of = moved ? back.p : cs.p; const int* turn_of = moved ? d_turn.p : nullptr;
     Buf<int> d_t2s(t2s), d_pos(pos), d_len(now); Buf<half> d_raw(raw), d_q(q), d_w(hw);
     for (int i = 0; i < M; ++i) if (rows[i].seq >= 0) {
       float* x = &tok[rows[i].seq][size_t(rows[i].pos) * D]; for (int d = 0; d < D; ++d) x[d] = __half2float(raw[size_t(i) * D + d]); rms(x, w.norm);
@@ -121,7 +125,7 @@ void correctness() {
     std::vector<std::vector<half>> scores(R); std::vector<std::vector<int>> lb(R), cnt(R);
     std::vector<std::vector<int8_t>> hk(R); std::vector<std::vector<float>> hs(R);
     for (int r = 0; r < R; ++r) {
-      OnecatPooledIndexKeysDesc k{}; k.k_raw_fp16 = d_raw.p; k.k_norm_w_fp16 = norm.p; k.value_w_fp16 = value.p; k.gate_w_fp16 = gate.p; k.member_bias_fp16 = bias.p; k.pool_norm_w_fp16 = pnorm.p; k.cos_sin_cache = cs.p;
+      OnecatPooledIndexKeysDesc k{}; k.k_raw_fp16 = d_raw.p; k.k_norm_w_fp16 = norm.p; k.value_w_fp16 = value.p; k.gate_w_fp16 = gate.p; k.member_bias_fp16 = bias.p; k.pool_norm_w_fp16 = pnorm.p; k.cos_sin_cache = table_of; k.first_rows = moved ? d_first.p : nullptr;
       k.token_keys_fp16 = tk[r]->p; k.pool_keys_i8 = pk[r]->p; k.pool_scales_fp32 = ps[r]->p; k.block_table = bt.p; k.token_to_seq = d_t2s.p; k.positions = d_pos.p; k.num_tokens = M; k.dim = D; k.pool = P; k.max_position = POS;
       k.max_blocks_per_seq = LB; k.block_size = B; k.dcp_size = R; k.dcp_rank = r; k.virtual_dummy_block = VB - 1; k.phys_dummy_block = VB / R - 1; k.norm_eps = EPS;
       ST(onecat_attn_pooled_index_keys(&k, st));
@@ -136,13 +140,13 @@ void correctness() {
       scores[r] = sc.get();
       if (r == 0) { // Rows that read all of their pools have none to score.
         Buf<half> q3(q); Buf<float> w3(size_t(M) * H); Buf<int> all3(M); const auto some = last.get();
-        ST(onecat_attn_pooled_index_queries(q3.p, d_w.p, w3.p, all3.p, cs.p, d_pos.p, M, H, P, POS, WS, K / P - 1, st));
+        ST(onecat_attn_pooled_index_queries(q3.p, d_w.p, w3.p, all3.p, table_of, d_pos.p, turn_of, M, H, P, POS, WS, K / P - 1, st));
         const auto few = all3.get();
         for (int i = 0; i < M; ++i) bad_few += few[i] != (rows[i].pos / P <= K / P - 1 ? -1 : some[i]);
       }
       { // The scorer for long passes, on the lists that are there already.
         Buf<half> q2(q), sc2(size_t(M) * stride); Buf<float> w2(size_t(M) * H); Buf<int> last2(M);
-        ST(onecat_attn_pooled_index_queries(q2.p, d_w.p, w2.p, last2.p, cs.p, d_pos.p, M, H, P, POS, WS, 0, st));
+        ST(onecat_attn_pooled_index_queries(q2.p, d_w.p, w2.p, last2.p, table_of, d_pos.p, turn_of, M, H, P, POS, WS, 0, st));
         OnecatMlaIndexInt8Desc l{}; l.q_idx_fp16 = q2.p; l.k_idx_cache_i8 = pk[r]->p; l.k_idx_scales_fp32 = ps[r]->p; l.q_weights_fp32 = w2.p; l.block_table = bt.p; l.token_to_seq = d_t2s.p; l.positions = last2.p; l.out_scores_fp16 = sc2.p; l.out_owned_lb = olb.p; l.out_owned_counts = oc.p;
         l.num_seqs = S; l.num_rows = M; l.idx_heads = H; l.page_size_comp = B / P; l.max_blocks_per_seq = LB; l.max_owned_blocks = LB; l.ratio = P; l.max_comp_len = LB * (B / P); l.score_stride = stride; l.dcp_size = R; l.dcp_rank = r; l.virtual_dummy_block = VB - 1; l.phys_dummy_block = VB / R - 1; l.q_is_ag_layout = 0x10;
         ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); const auto other = sc2.get(); const auto lists = olb.get(), counts = oc.get();
@@ -221,7 +225,7 @@ void bench(int rows, int ctx) {
       if (part == 0) ST(onecat_attn_pooled_index_keys(&k, st));
       if (part == 1) ST(onecat_attn_pooled_index_score(&s, st));
       if (part == 2) ST(onecat_attn_mla_index_topk_local(&t, st));
-      if (part == 4) { ST(onecat_attn_pooled_index_queries(q.p, hw.p, w2.p, last.p, cs.p, d_pos.p, rows, H, P, POS, WS, 0, st)); ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); }
+      if (part == 4) { ST(onecat_attn_pooled_index_queries(q.p, hw.p, w2.p, last.p, cs.p, d_pos.p, nullptr, rows, H, P, POS, WS, 0, st)); ST(onecat_attn_mla_index_score_int8_dcp(sess, &l, st)); }
       if (part == 3) ST(onecat_attn_pooled_index_select(pairs.p, d_pos.p, out.p, rows, R, EACH, P, K, st)); };
     const int n = rows > 256 ? 10 : 100; go(); go(); cudaEvent_t a, b; OK(cudaEventCreate(&a)); OK(cudaEventCreate(&b)); OK(cudaEventRecord(a, c)); for (int i = 0; i < n; ++i) go(); OK(cudaEventRecord(b, c)); OK(cudaEventSynchronize(b)); float ms; OK(cudaEventElapsedTime(&ms, a, b)); us[part] = ms * 1e3 / n; cudaEventDestroy(a); cudaEventDestroy(b); }
   std::printf("rows %4d, context %6d: us keys %.1f, scores %.1f, local top %.1f, choice %.1f; scores of the scorer for long passes %.1f\n", rows, ctx, us[0], us[1], us[2], us[3], us[4]); std::fflush(stdout);

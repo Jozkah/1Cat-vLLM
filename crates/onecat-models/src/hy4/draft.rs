@@ -677,6 +677,32 @@ impl Hy4Rank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         let (dummy, block, most) = (self.shape.dummy_block, self.shape.block, self.graph_most());
+        let width = round.mtp_steps as usize + 1;
+        let real = round.num_seqs as usize * width;
+        let places: Vec<i32> = (0..real)
+            .map(|i| round.base_kv_lens[i / width] + (i % width) as i32)
+            .collect();
+        let starts: Vec<i32> = (0..=round.num_seqs).map(|s| s * width as i32).collect();
+        let step = Tokens {
+            ids: &vec![0; real],
+            positions: &places,
+            slots: &round.verify_slot_mapping,
+            starts: &starts,
+            table: &round.block_table,
+            stride: round.max_blocks_per_seq as usize,
+        };
+        self.turn(&step, None, &round.rope_pos_deltas, stream)?;
+        // What pictures save is in the turns; the positions say where the caches have a token.
+        let without;
+        let round = if round.rope_pos_deltas.is_empty() {
+            round
+        } else {
+            without = MtpRoundInput {
+                rope_pos_deltas: Vec::new(),
+                ..round.clone()
+            };
+            &without
+        };
         let (stride, max_kv_len) = self.step_io.upload_mtp_verify_round(
             round, drafts, seqs, recorded, dummy, block, 0, most, stream,
         )?;

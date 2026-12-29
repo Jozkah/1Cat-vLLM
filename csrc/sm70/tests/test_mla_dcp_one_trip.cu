@@ -40,7 +40,8 @@ struct Rank {
   int32_t *table, *t2s, *starts, *positions, *picks;
   char *partial, *received;
   half *raw, *norm;
-  float* turns;
+  float *turns, *back;  // `back`: the same table from its end, read through `back_rows`
+  int32_t* back_rows;
   void* work;
   size_t cached;
 };
@@ -63,12 +64,13 @@ template <class F> void each(F&& f) {
   for (auto& t : ranks) t.join();
 }
 
-OnecatMlaLatent576PrepDesc keep(int i, int rows, int heads) {
+OnecatMlaLatent576PrepDesc keep(int i, int rows, int heads, bool from_end) {
   const Rank& r = g[i];
   OnecatMlaLatent576PrepDesc p{};
   p.q_rope_in_fp16 = p.q_rope_out_fp16 = r.q; p.kv_a_raw_fp16 = r.raw; p.kv_norm_w_fp16 = r.norm; p.c_kv_cache_i8 = r.kv; p.c_kv_scales_fp32 = r.scales; p.k_rope_cache_fp16 = r.rope; p.cos_sin_cache = r.turns; p.block_table = r.table; p.token_to_seq = r.t2s; p.positions = r.positions;
   p.num_tokens = rows; p.num_q_heads = heads; p.q_in_stride = p.q_out_stride = 576; p.q_in_offset = p.q_out_offset = 512; p.q_in_halves = 1; p.max_position = kContext; p.max_blocks_per_seq = kBlocks; p.block_size = kBlock; p.dcp_size = W; p.dcp_rank = i; p.virtual_dummy_block = kBlocks + 4;
   p.phys_dummy_block = kBlocks / W + 1; p.write_paged = 1; p.norm_eps = 1e-5f;
+  if (from_end) { p.cos_sin_cache = r.back; p.rope_rows = r.back_rows; }
   return p;
 }
 
@@ -97,7 +99,7 @@ void go(int way, int rows, int heads) {
   if (way > 0) {
     for (int i = 0; i < W; ++i) {
       OK(cudaSetDevice(i));
-      const auto p = keep(i, rows, heads);
+      const auto p = keep(i, rows, heads, way == 3);
       if (way == 2) ST(onecat_attn_mla_latent576_prep_fp16(&p, g[i].st));
       if (way == 3) { ST(onecat_attn_mla_latent576_one_trip(g[i].sess, g[i].comm, &p, &a[i], &c[i], g[i].st)); }
       else ST(onecat_attn_mla_dcp_latent576_ll_fused(g[i].sess, g[i].comm, &a[i], &c[i], g[i].st));
@@ -130,6 +132,8 @@ int run(int rows, int heads, int context, int round, bool store) {
   for (int i = 0; i < W; ++i) {
     OK(cudaSetDevice(i));
     fill(g[i], g[i].positions, positions); fill(g[i], g[i].picks, picks);
+    std::vector<int32_t> from_end(positions.size()); for (size_t t = 0; t < positions.size(); ++t) from_end[t] = kContext - 1 - positions[t];
+    fill(g[i], g[i].back_rows, from_end);
     fill(g[i], g[i].q, halves(size_t(rows) * heads * 576, 1.0f, 500 + i * 7 + round));
   }
   int bad = 0;
@@ -242,7 +246,7 @@ int main(int argc, char** argv) {
     size_t sums;
     const size_t part = part_bytes(kMostRows, kMostHeads, &sums);
     r.q = room<half>(most * 576); r.q_all = room<half>(W * most * 576); r.out[0] = room<half>(most * 512); r.out[1] = room<half>(most * 512);
-    r.partial = room<char>(W * part); r.received = room<char>(W * part); r.work = room<char>(kWork); r.positions = room<int32_t>(kMostRows); r.picks = room<int32_t>(size_t(kMostRows) * kTopk);
+    r.partial = room<char>(W * part); r.received = room<char>(W * part); r.work = room<char>(kWork); r.positions = room<int32_t>(kMostRows); r.back_rows = room<int32_t>(kMostRows); r.picks = room<int32_t>(size_t(kMostRows) * kTopk);
     fill(r, r.table = room<int32_t>(kBlocks), table); fill(r, r.t2s = room<int32_t>(kMostRows), std::vector<int32_t>(kMostRows, 0)); fill(r, r.starts = room<int32_t>(2), std::vector<int32_t>{0, kMostRows});
     std::mt19937 e(77 + i);
     std::vector<int8_t> kv(cached * 512);
@@ -252,7 +256,8 @@ int main(int argc, char** argv) {
     for (auto& x : sink) x = 0.01f * (e() % 300);
     std::vector<float> turns(size_t(kContext) * 64);
     for (int p = 0; p < kContext; ++p) for (int k = 0; k < 32; ++k) { const double a = p * std::pow(1e4, -k / 32.0); turns[size_t(p) * 64 + k] = float(std::cos(a)); turns[size_t(p) * 64 + 32 + k] = float(std::sin(a)); }
-    fill(r, r.turns = room<float>(turns.size()), turns); fill(r, r.raw = room<half>(size_t(kMostRows) * 576), halves(size_t(kMostRows) * 576, 1.2f, 41)); fill(r, r.norm = room<half>(512), halves(512, 0.8f, 42)); r.cached = cached;
+    std::vector<float> back(turns.size()); for (int p = 0; p < kContext; ++p) std::copy_n(&turns[size_t(p) * 64], 64, &back[size_t(kContext - 1 - p) * 64]);
+    fill(r, r.back = room<float>(back.size()), back); fill(r, r.turns = room<float>(turns.size()), turns); fill(r, r.raw = room<half>(size_t(kMostRows) * 576), halves(size_t(kMostRows) * 576, 1.2f, 41)); fill(r, r.norm = room<half>(512), halves(512, 0.8f, 42)); r.cached = cached;
     fill(r, r.kv = room<int8_t>(kv.size()), kv); fill(r, r.scales = room<float>(scales.size()), scales); fill(r, r.rope = room<half>(cached * 64), halves(cached * 64, 0.7f, 900 + i)); fill(r, r.sink = room<float>(kMostHeads), sink);
     OnecatMlaDcpLatent576AttnDesc none{}; OnecatMlaDcpCombineDesc no{};
     ST(onecat_attn_mla_dcp_latent576_ll_fused(r.sess, r.comm, &none, &no, r.st));

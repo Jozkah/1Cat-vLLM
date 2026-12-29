@@ -38,6 +38,13 @@ impl VisionPixelBounds {
         if meta.arch == VisionArch::DeepSeekVl {
             return Ok(*meta);
         }
+        // Hy4's table of places and its scratch are made for the largest picture of the checkpoint.
+        let ceil_px = if meta.arch == VisionArch::Hy4 {
+            out.min_pixels = out.min_pixels.min(meta.max_pixels);
+            meta.max_pixels
+        } else {
+            ceil_px
+        };
         if let Some(hi) = self.max_pixels {
             out.max_pixels = hi.min(ceil_px);
         }

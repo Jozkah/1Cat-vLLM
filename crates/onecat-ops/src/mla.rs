@@ -657,6 +657,8 @@ pub struct PooledIndexQueries {
     pub out_last_visible: DeviceMutPtr,
     pub cos_sin: DevicePtr,
     pub positions: DevicePtr,
+    /// The rows of `cos_sin` that turn the queries.
+    pub rope_rows: DevicePtr,
     pub rows: i32,
     pub heads: i32,
     pub pool: i32,
@@ -676,6 +678,7 @@ pub fn attn_pooled_index_queries(x: &PooledIndexQueries, stream: OnecatStream) -
             x.out_last_visible.as_typed_mut_ptr::<i32>(),
             x.cos_sin.as_typed_ptr::<f32>(),
             x.positions.as_typed_ptr::<i32>(),
+            x.rope_rows.as_typed_ptr::<i32>(),
             x.rows,
             x.heads,
             x.pool,

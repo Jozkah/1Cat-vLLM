@@ -393,6 +393,7 @@ fn expand_single_media_item(
                     | VisionArch::Inkling2
                     | VisionArch::MistralPixtral
                     | VisionArch::MuseGlimmer
+                    | VisionArch::Hy4
             ),
         "video input is not supported for this model; send pictures"
     );
@@ -489,6 +490,17 @@ fn expand_single_media_item(
     let n_tok = grid_t
         .checked_mul(g.num_merged_tokens())
         .context("vision token count overflow")?;
+    if eff.arch == VisionArch::Hy4 {
+        // The model reads one more token at the end of every line of the picture.
+        let gthw = [1, g.merged_h as i32, g.merged_w as i32 + 1];
+        let n_tok = g.merged_h * (g.merged_w + 1);
+        let chash = salt_content_hash(base_hash, g.width, g.height, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let picture = resize_if_needed(frames.remove(0), g.height, g.width)?;
+        let mut v = VisionImageInput::new(picture, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, gthw));
+    }
     // Before the frames are resized: a refused video costs no resize.
     check_item_tokens(n_tok, eff)?;
     let gthw = [grid_t as i32, g.merged_h as i32, g.merged_w as i32];
@@ -523,7 +535,8 @@ fn check_item_tokens(tokens: usize, eff: &VisionModelMetadata) -> Result<()> {
         VisionArch::DeepSeekVl
         | VisionArch::Inkling2
         | VisionArch::MistralPixtral
-        | VisionArch::MuseGlimmer => {
+        | VisionArch::MuseGlimmer
+        | VisionArch::Hy4 => {
             return Ok(());
         }
     }

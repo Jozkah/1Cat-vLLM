@@ -444,6 +444,7 @@ typedef struct OnecatMlaLatent576PrepDesc {
   const int32_t* token_to_seq;     // [num_tokens]
   const int32_t* state_slots;      // Optional [num_seqs]
   const int32_t* positions;        // [num_tokens]
+  const int32_t* rope_rows;        // Optional [num_tokens]: rows of cos_sin_cache, by default the positions
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t q_in_stride;             // e.g. 256
@@ -584,6 +585,8 @@ typedef struct OnecatPooledIndexKeysDesc {
   const int32_t* block_table;   // [num_seqs, max_blocks_per_seq]
   const int32_t* token_to_seq;  // [num_tokens]
   const int32_t* positions;     // [num_tokens]
+  const int32_t* first_rows;    // Optional [num_tokens]: the row of cos_sin_cache of the first member of the
+                                // pool that the token is in, by default its position
   int32_t num_tokens;
   int32_t dim;                  // 128
   int32_t pool;                 // 2 to 8 tokens
@@ -642,11 +645,13 @@ OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* de
 // What onecat_attn_mla_index_score_int8_dcp needs to give the same scores in a long pass: the queries
 // [num_rows, heads, dim] rotated in place, their weights scaled in FP32, and as the positions the last
 // token before each row's own pool. A row with at most `picks` pools before its own gets -1, nothing to
-// score: onecat_attn_pooled_index_select gives it all of them.
+// score: onecat_attn_pooled_index_select gives it all of them. `rope_rows` (optional): rows of
+// cos_sin_cache, by default the positions.
 OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* weights_fp16,
                                               float* out_weights_fp32, int32_t* out_last_visible,
                                               const float* cos_sin_cache, const int32_t* positions,
-                                              int32_t num_rows, int32_t heads, int32_t pool,
+                                              const int32_t* rope_rows, int32_t num_rows,
+                                              int32_t heads, int32_t pool,
                                               int32_t max_position, float weight_scale,
                                               int32_t picks, OnecatStream stream);
 

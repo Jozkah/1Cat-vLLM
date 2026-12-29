@@ -13,6 +13,7 @@ pub mod audio_tower;
 mod audio_tower_load;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
+pub mod hy4_vit;
 pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;

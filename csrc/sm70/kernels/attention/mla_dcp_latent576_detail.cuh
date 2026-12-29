@@ -186,7 +186,7 @@ __global__ __launch_bounds__(256, 3) void mla576_q_ag_precompact_kernel(
       const int32_t part = at % 72 - 64;  // A head has 72 of 8 numbers, the last 8 of them turned.
       if (part < 0) return v;
       const int32_t token = at / (n_u4 / num_tokens);
-      const int32_t p = min(max(__ldg(keep.positions + token_offset + token), 0), keep.max_position - 1);
+      const int32_t p = min(max(__ldg(keep.rope_rows + token_offset + token), 0), keep.max_position - 1);
       const float4* cs = reinterpret_cast<const float4*>(keep.cos_sin_cache + static_cast<int64_t>(p) * 64) + (part & 3) * 2;
       const uint4 w = __ldg(q_in_u4 + (part < 4 ? at + 4 : at - 4));
       const float4 c0 = __ldg(cs), c1 = __ldg(cs + 1), s0 = __ldg(cs + 8), s1 = __ldg(cs + 9);

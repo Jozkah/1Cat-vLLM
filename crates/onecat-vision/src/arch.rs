@@ -15,6 +15,7 @@ pub enum VisionArch {
     Inkling2,
     MistralPixtral,
     MuseGlimmer,
+    Hy4,
 }
 
 impl VisionArch {
@@ -23,6 +24,8 @@ impl VisionArch {
         let lower = hint.to_ascii_lowercase();
         if lower.contains("muse_glimmer") || lower.contains("museglimmer") {
             Self::MuseGlimmer
+        } else if lower.contains("hy_v4") || lower.contains("hyv4") {
+            Self::Hy4
         } else if lower.contains("mistral5")
             || lower.contains("nemochonk")
             || lower.contains("mistral_pixtral")
@@ -87,6 +90,7 @@ impl VisionArch {
             Self::Inkling2 => "inkling2_vision",
             Self::MistralPixtral => "mistral_pixtral",
             Self::MuseGlimmer => "muse_glimmer_vision",
+            Self::Hy4 => "hy4_vision",
         }
     }
 }
@@ -194,6 +198,20 @@ impl VisionAdapterConfig {
                 use_mrope_3d: false,
                 interleaved_mrope: false,
                 mrope_section: [0, 0, 0],
+                merge_grouped_patches: false,
+            },
+            VisionArch::Hy4 => Self {
+                arch,
+                patch_size: 16,
+                temporal_patch_size: 1,
+                merge_size: 2,
+                min_pixels: crate::hy4_vit::HY4_MIN_PIXELS,
+                max_pixels: crate::hy4_vit::HY4_MAX_PIXELS,
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                use_mrope_3d: true,
+                interleaved_mrope: true,
+                mrope_section: [12, 10, 10],
                 merge_grouped_patches: false,
             },
         }
@@ -306,6 +324,11 @@ mod tests {
                 &json!({"vision_config": {"model_type": "siglip_vision_model"}})
             ),
             VisionArch::SiglipLlava
+        );
+
+        assert_eq!(
+            VisionArch::from_config_json(&json!({"vision_config": {"model_type": "hy_v4_flash"}})),
+            VisionArch::Hy4
         );
 
         let qwen = VisionAdapterConfig::for_arch(VisionArch::QwenVl);

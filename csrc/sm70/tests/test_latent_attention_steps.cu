@@ -54,9 +54,12 @@ void in_halves(int rows, int H) {
   for (int i = 0; i < rows; ++i) pos[i] = 17 * i + 3;
   for (size_t h = 0; h < size_t(rows) * H; ++h) for (int i = 0; i < 32; ++i) { whole[h * 576 + 512 + i] = q[h * 256 + 192 + 2 * i]; whole[h * 576 + 544 + i] = q[h * 256 + 193 + 2 * i]; }
   half *pairs = up(q), *out = up(std::vector<half>(whole.size())), *here = up(whole);
+  std::vector<float> back(cs.size()); std::vector<int> turn(rows);  // The table from its end, for the second way.
+  for (int p = 0; p < POS; ++p) std::copy_n(&cs[size_t(p) * 64], 64, &back[size_t(POS - 1 - p) * 64]);
+  for (int i = 0; i < rows; ++i) turn[i] = POS - 1 - std::min(pos[i], POS - 1);
   OnecatMlaLatent576PrepDesc p{}; p.kv_a_raw_fp16 = up(raw); p.kv_norm_w_fp16 = up(norm); p.cos_sin_cache = up(cs); p.positions = up(pos); p.max_position = POS; p.num_tokens = rows; p.num_q_heads = H; p.q_out_stride = 576; p.q_out_offset = 512; p.dcp_size = 1; p.norm_eps = 1e-5f;
   p.q_rope_in_fp16 = pairs; p.q_rope_out_fp16 = out; p.q_in_stride = 256; p.q_in_offset = 192; ST(onecat_attn_mla_latent576_prep_fp16(&p, st));
-  p.q_rope_in_fp16 = p.q_rope_out_fp16 = here; p.q_in_stride = 576; p.q_in_offset = 512; p.q_in_halves = 1; ST(onecat_attn_mla_latent576_prep_fp16(&p, st));
+  p.q_rope_in_fp16 = p.q_rope_out_fp16 = here; p.q_in_stride = 576; p.q_in_offset = 512; p.q_in_halves = 1; p.cos_sin_cache = up(back); p.rope_rows = up(turn); ST(onecat_attn_mla_latent576_prep_fp16(&p, st));
   const auto a = down(out, whole.size()), b = down(here, whole.size()); int wrong = 0;
   for (size_t h = 0; h < size_t(rows) * H; ++h) wrong += std::memcmp(&a[h * 576 + 512], &b[h * 576 + 512], 128) != 0;
   check(wrong == 0, "queries turned in place, rows, heads", rows, H, 0, wrong);

@@ -14,9 +14,11 @@ mod ffn;
 mod index;
 mod init;
 mod ngram;
+mod pictures;
 mod runner;
 mod short;
 mod sure;
+mod turns;
 mod weights;
 mod window;
 mod windows;
@@ -30,6 +32,8 @@ use crate::blocks::{StepDeviceStaging, UnifiedLmHead, VocabParallelEmbed};
 use alone::Alone;
 use draft::Drafter;
 use ngram::NgramHost;
+use pictures::Pictures;
+use turns::Turns;
 use weights::{Layer, Mix};
 use windows::Windows;
 
@@ -148,6 +152,8 @@ pub struct Hy4Rank {
     step_io: StepDeviceStaging,
     windows: Windows,
     alone: Alone,
+    turns: Turns,
+    pictures: Option<Pictures>,
     ngram: Option<NgramHost>,
     draft: Option<Drafter>,
     /// The drafter's slots by the rows of the last pass, if that was a plain step.

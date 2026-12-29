@@ -1033,6 +1033,7 @@ inline OnecatStatus launch_m576_s1_s2(
     keep.block_table = prep->block_table;
     keep.token_to_seq = prep->token_to_seq;
     keep.positions = prep->positions;
+    keep.rope_rows = prep->rope_rows != nullptr ? prep->rope_rows : prep->positions;
     keep.max_position = prep->max_position;
     keep.max_blocks_per_seq = prep->max_blocks_per_seq;
     keep.block_size = prep->block_size;

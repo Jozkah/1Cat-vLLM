@@ -23,6 +23,7 @@ struct Keep {
   const int32_t* token_to_seq;
   const int32_t* state_slots;
   const int32_t* positions;
+  const int32_t* rope_rows;  // Rows of cos_sin_cache
   int32_t max_position, max_blocks_per_seq, block_size, win_ring_len;
   int32_t dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block;
   int32_t write_paged, direct_ring_write;
@@ -53,7 +54,7 @@ __device__ __forceinline__ void keep_row(const Keep& k, int32_t tok, __half* s_k
 
   // Warp 0 rotates k_rope[512..576] (interleaved -> half-split matching Q).
   if (warp == 0) {
-    const int32_t at = min(max(pos, 0), k.max_position - 1);
+    const int32_t at = min(max(__ldg(k.rope_rows + tok), 0), k.max_position - 1);
     const float* cs = k.cos_sin_cache + static_cast<int64_t>(at) * 64;
     const float c = __ldg(cs + lane);
     const float s = __ldg(cs + 32 + lane);

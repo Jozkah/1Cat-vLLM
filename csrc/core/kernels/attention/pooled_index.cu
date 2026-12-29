@@ -88,8 +88,8 @@ __global__ __launch_bounds__(128, 8) void pooled_index_pool_keys_kernel(
     PoolCache c, const __half* __restrict__ value_w, const __half* __restrict__ gate_w,
     const __half* __restrict__ member_bias, const __half* __restrict__ norm_w,
     const float* __restrict__ cos_sin, const __half* __restrict__ token_keys,
-    int8_t* __restrict__ pool_keys, float* __restrict__ pool_scales, int32_t pool,
-    int32_t max_position, float eps) {
+    int8_t* __restrict__ pool_keys, float* __restrict__ pool_scales,
+    const int32_t* __restrict__ first_rows, int32_t pool, int32_t max_position, float eps) {
   __shared__ __align__(16) float s_key[kMostPool][kDim];
   __shared__ float s_out[kDim];
   __shared__ float s_sum[4];
@@ -143,7 +143,8 @@ __global__ __launch_bounds__(128, 8) void pooled_index_pool_keys_kernel(
   float y = s_out[tid];
   if (tid >= kGroup) {  // Pairs of neighbours turn by the position of the pool's first member.
     const int32_t pair = (tid - kGroup) >> 1, other = tid ^ 1;
-    const int32_t at = min(pos - (pool - 1), max_position - 1);
+    const int32_t row = first_rows != nullptr ? __ldg(first_rows + tok) : pos - (pool - 1);
+    const int32_t at = min(max(row, 0), max_position - 1);
     const float* cs = cos_sin + static_cast<int64_t>(at) * kGroup;
     const float co = __ldg(cs + pair), si = __ldg(cs + 32 + pair);
     y = (tid & 1) != 0 ? fmaf(y, co, s_out[other] * si) : fmaf(y, co, -s_out[other] * si);
@@ -269,8 +270,8 @@ __global__ __launch_bounds__(256, 4) void pooled_index_score_kernel(
 __global__ __launch_bounds__(256) void pooled_index_queries_kernel(
     __half* __restrict__ q, const __half* __restrict__ weights, float* __restrict__ out_weights,
     int32_t* __restrict__ out_last_visible, const float* __restrict__ cos_sin,
-    const int32_t* __restrict__ positions, int32_t heads, int32_t pool, int32_t max_position,
-    float weight_scale, int32_t picks) {
+    const int32_t* __restrict__ positions, const int32_t* __restrict__ rope_rows, int32_t heads,
+    int32_t pool, int32_t max_position, float weight_scale, int32_t picks) {
   const int32_t row = static_cast<int32_t>(blockIdx.x), tid = static_cast<int32_t>(threadIdx.x);
   const int32_t pos = __ldg(positions + row);
   if (tid == 0) out_last_visible[row] = pos / pool <= picks ? -1 : pos / pool * pool - 1;
@@ -278,7 +279,8 @@ __global__ __launch_bounds__(256) void pooled_index_queries_kernel(
     const int64_t at = static_cast<int64_t>(row) * heads + tid;
     out_weights[at] = __half2float(__ldg(weights + at)) * weight_scale;
   }
-  const float* cs = cos_sin + static_cast<int64_t>(min(max(pos, 0), max_position - 1)) * kGroup;
+  const int32_t turn = __ldg(rope_rows + row);
+  const float* cs = cos_sin + static_cast<int64_t>(min(max(turn, 0), max_position - 1)) * kGroup;
   for (int32_t i = tid; i < heads * (kGroup / 2); i += 256) {
     const int32_t h = i / (kGroup / 2), pair = i % (kGroup / 2);
     half2* at = reinterpret_cast<half2*>(
@@ -473,7 +475,8 @@ OnecatStatus onecat_attn_pooled_index_keys(const OnecatPooledIndexKeysDesc* desc
       static_cast<const __half*>(desc->gate_w_fp16),
       static_cast<const __half*>(desc->member_bias_fp16),
       static_cast<const __half*>(desc->pool_norm_w_fp16), desc->cos_sin_cache, keys,
-      desc->pool_keys_i8, desc->pool_scales_fp32, desc->pool, desc->max_position, desc->norm_eps);
+      desc->pool_keys_i8, desc->pool_scales_fp32, desc->first_rows, desc->pool, desc->max_position,
+      desc->norm_eps);
   return check_kernel_launch(what);
 }
 
@@ -511,7 +514,8 @@ OnecatStatus onecat_attn_pooled_index_score(const OnecatPooledIndexScoreDesc* de
 OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* weights_fp16,
                                               float* out_weights_fp32, int32_t* out_last_visible,
                                               const float* cos_sin_cache, const int32_t* positions,
-                                              int32_t num_rows, int32_t heads, int32_t pool,
+                                              const int32_t* rope_rows, int32_t num_rows,
+                                              int32_t heads, int32_t pool,
                                               int32_t max_position, float weight_scale,
                                               int32_t picks, OnecatStream stream) {
   const char* what = "onecat_attn_pooled_index_queries";
@@ -526,8 +530,8 @@ OnecatStatus onecat_attn_pooled_index_queries(void* q_inout_fp16, const void* we
   pooled_index_queries_kernel<<<static_cast<unsigned int>(num_rows), 256, 0,
                                 onecat::detail::unwrap_stream(stream)>>>(
       static_cast<__half*>(q_inout_fp16), static_cast<const __half*>(weights_fp16),
-      out_weights_fp32, out_last_visible, cos_sin_cache, positions, heads, pool, max_position,
-      weight_scale, picks);
+      out_weights_fp32, out_last_visible, cos_sin_cache, positions,
+      rope_rows != nullptr ? rope_rows : positions, heads, pool, max_position, weight_scale, picks);
   return check_kernel_launch(what);
 }
 

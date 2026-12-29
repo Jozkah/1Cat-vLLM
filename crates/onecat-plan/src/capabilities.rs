@@ -145,7 +145,7 @@ impl ModelFamily {
                 supports_dynamic_k: true,
                 most_drafted: Some(4),
                 supports_decode_lookahead: false,
-                uses_physical_kv_positions: false,
+                uses_physical_kv_positions: true,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
                 has_non_gdn_recurrent_prefix_state: true,

@@ -18,6 +18,7 @@ use onecat_ops::{
     DeviceBuffer, Event, OnecatNgramGateOffsetsDesc, OnecatStream, PinnedBuf, Session,
 };
 use onecat_plan::Hy4NgramConfig;
+use onecat_vision::hy4_vit::HY4_IMAGE_TOKEN_ID;
 use serde_json::Value;
 
 use crate::StepInput;
@@ -210,7 +211,8 @@ impl NgramHost {
             let table = &step.table[seq * stride..][..stride];
             for i in span[0] as usize..span[1] as usize {
                 let own = self.number(step.ids[i]);
-                known.push(own.is_some());
+                // A picture's tokens get nothing from the table, but count as words before the next ones.
+                known.push(own.is_some() && step.ids[i] != HY4_IMAGE_TOKEN_ID);
                 numbers.push(own.unwrap_or(self.pad));
                 for back in 1..order {
                     let before = usize::try_from(step.positions[i])
