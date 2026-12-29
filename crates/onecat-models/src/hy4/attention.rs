@@ -331,7 +331,7 @@ impl Hy4Rank {
         let (total, heads, ranks) = (dims.num_tokens as usize, w.heads as usize, shape.dcp);
         let query = heads * ROW as usize;
         let value = heads * LATENT as usize;
-        // Every slice of the exchange has the size of a full one: the ranks write into each other's memory.
+        // Where the ranks write into each other's memory, every slice of the exchange has the size of a full one.
         let full_sums = (EXCHANGE_ROWS.min(self.shape.step_rows) * value * 2).next_multiple_of(256);
         let full_part =
             full_sums + (EXCHANGE_ROWS.min(self.shape.step_rows) * heads * 4).next_multiple_of(256);
@@ -339,7 +339,7 @@ impl Hy4Rank {
             let rows = EXCHANGE_ROWS.min(total - first);
             let mine = at(&s.queries, first * query * 2);
             let linked = comm.filter(|c| ranks == 4 && c.has_nvlink_p2p());
-            let direct = linked.filter(|_| matches!(heads, 8 | 16));
+            let direct = linked.filter(|_| rows >= DIRECT_ROWS && matches!(heads, 8 | 16));
             let (sums, part) = if direct.is_some() {
                 (full_sums, full_part)
             } else {
@@ -397,7 +397,7 @@ impl Hy4Rank {
                 ops_mla::attn_mla_latent576_one_trip(sess, c, keep, &read, &join, stream)?;
                 return Ok(());
             }
-            if let Some(c) = direct.filter(|_| rows >= DIRECT_ROWS) {
+            if let Some(c) = direct {
                 let read = read(own, &s.received);
                 ops_mla::attn_mla_dcp_latent576_p2p(sess, c, &read, stream)?;
                 ops_mla::attn_mla_dcp_combine_invrope(&join(&s.received), stream)?;
