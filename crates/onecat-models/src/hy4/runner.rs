@@ -28,6 +28,22 @@ impl Hy4Rank {
             .lookup(comm, ids, at_mut(&self.s.out, 0), rows, stream)
     }
 
+    /// For debugging: the mean size of the streams, and the start of the last token's first one.
+    fn trace(&self, flow: &mut Flow, what: &str, rows: i32, stream: OnecatStream) -> Result<()> {
+        self.settle(flow, rows, stream)?;
+        let hidden = self.shape.hidden as usize;
+        let n = rows as usize * 4 * hidden;
+        let x: Vec<f32> = ops_mem::read_device_vec(at(&self.s.streams, 0), n, stream)?;
+        let size = |s: &[f32]| s.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
+        let mean = x.chunks_exact(hidden).map(size).sum::<f64>() / (rows as f64 * 4.0);
+        let last = &x[(rows as usize - 1) * 4 * hidden..][..5];
+        eprintln!(
+            "HYTRACE rank {} {what} {mean:.4} {last:.4?}",
+            self.shape.dcp_rank
+        );
+        Ok(())
+    }
+
     /// Logits of the rows in `wanted`, or of all.
     fn head(
         &self,
@@ -126,11 +142,20 @@ impl Hy4Rank {
             }
             let of_layer = (layer, cache);
             self.run_attention((sess, comm), &mut flow, of_layer, dims, lists_done, stream)?;
+            let traced = logit_token_indices.is_some()
+                && rows <= 64
+                && std::env::var_os("ONECAT_HY4_TRACE").is_some();
+            if traced {
+                self.trace(&mut flow, &format!("L{l:02} after attention"), rows, stream)?;
+            }
             if layer.attn.index.is_some() {
                 lists_done = true;
                 self.keep_picks(l, rows, logit_token_indices, stream)?;
             }
             self.run_ffn(sess, &mut flow, layer, rows, stream)?;
+            if traced {
+                self.trace(&mut flow, &format!("L{l:02} after block"), rows, stream)?;
+            }
         }
         self.head(sess, &mut flow, rows, logit_token_indices, stream)
     }

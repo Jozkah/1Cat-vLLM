@@ -609,6 +609,14 @@ impl Hy4Rank {
             k
         };
 
+        if self.lm_head.rank == 0 && std::env::var_os("ONECAT_HY4_DRAFTS").is_some() {
+            let sure: Vec<f32> = sure.iter().map(|&w| f32::from_bits(w as u32)).collect();
+            let line = format!(
+                "base={:?} last={last:?} drafts={drafts:?} sure={sure:.3?} checked={checked}",
+                round.base_kv_lens
+            );
+            eprintln!("HYDRAFT {line}");
+        }
         // The check reads the same places; only the tokens are others, and the rows of the n-gram table.
         let mut tokens = vec![0; seqs * width];
         SpecRoundHelpers::build_verify_tokens(&last, &drafts, n, k, &mut tokens);
