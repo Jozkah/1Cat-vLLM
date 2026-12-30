@@ -23,7 +23,7 @@ pub(super) use super::kv_budget::{
     Qwen4KvBudgetArgs, Qwen4KvBudgetResult, compute_qwen4_gdn_slots, compute_qwen4_kv_budget,
     detect_moe_prepack_workspace_bytes, df_kv_buffer_layout, effective_df_kv_codec,
 };
-use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
+use super::kv_pool::{KvPool, alloc_qwen4_kv_arena_and_tiered};
 
 pub(super) struct KvAndGdnCaches {
     pub df_ring: Option<super::dflash2_ring::Layout>,
@@ -32,6 +32,8 @@ pub(super) struct KvAndGdnCaches {
     pub(super) kv_arena: PagedKvArena,
     pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) mtp_tier_config: Option<TieredKvConfig>,
+    /// Memory of hot slots that the picture encoder borrows.
+    pub(super) encoder_scratch: Option<DeviceBuffer>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -72,6 +74,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     mtp_kv_layers: usize,
     mtp_min_hot: Option<usize>,
     min_prepack_workspace_bytes: usize,
+    encoder_scratch_bytes: usize,
     stream: OnecatStream,
 ) -> Result<KvAndGdnCaches> {
     if !matches!(
@@ -188,6 +191,17 @@ pub(super) fn alloc_kv_and_gdn_caches(
     };
     let qsa_ring_est = if has_qsa_indexer {
         num_kv_layers * (phys_gdn_slots + 256) * 4 * (qsa_indexer_dim as usize) * 2
+    } else {
+        0
+    };
+    // A pool behind host memory lends the encoder its scratch. The lane has a share of the hot slots
+    // of its own at their end. The slots it lends take the place of the reserve for that scratch, so
+    // they may not be more.
+    let lend_bytes = if plan.host_kv.active_sparse_enabled()
+        && !plan.prefill_lane.enabled
+        && encoder_scratch_bytes <= onecat_plan::VISION_WORKSPACE_HEADROOM_BYTES
+    {
+        encoder_scratch_bytes
     } else {
         0
     };
@@ -313,29 +327,35 @@ pub(super) fn alloc_kv_and_gdn_caches(
             host_df_codec,
         )
     };
-    let (kv_arena, tiered_kv, total_virtual_blocks, mtp_tier_config) =
-        alloc_qwen4_kv_arena_and_tiered(
-            sess,
-            &plan.host_kv,
-            budget.avail_kv_bytes,
-            native_total_kv_blocks,
-            num_kv_layers,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-            plan.kv_codec,
-            dcp_size,
-            dcp_rank,
-            has_qsa_indexer,
-            qsa_index.block_bytes(),
-            mtp_kv_layers,
-            df_kv_per_block_tiered,
-            mtp_min_hot,
-            max_step_tokens,
-            max_batch,
-            rank,
-            stream,
-        )?;
+    let KvPool {
+        kv_arena,
+        tiered_kv,
+        total_virtual_blocks,
+        mtp_tier_config,
+        encoder_scratch,
+    } = alloc_qwen4_kv_arena_and_tiered(
+        sess,
+        &plan.host_kv,
+        budget.avail_kv_bytes,
+        native_total_kv_blocks,
+        num_kv_layers,
+        block_size as usize,
+        local_kv_heads as usize,
+        head_dim as usize,
+        plan.kv_codec,
+        dcp_size,
+        dcp_rank,
+        has_qsa_indexer,
+        qsa_index.block_bytes(),
+        mtp_kv_layers,
+        df_kv_per_block_tiered,
+        mtp_min_hot,
+        max_step_tokens,
+        max_batch,
+        lend_bytes,
+        rank,
+        stream,
+    )?;
     let idx_total_blocks = total_virtual_blocks + 1;
     if rank == 0 {
         info!(
@@ -356,6 +376,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             prefix_gdn_slots = budget.prefix_gdn_slots,
             workspace_mb = workspace_bytes / (1024 * 1024),
             prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
+            lent_scratch_mb = encoder_scratch.as_ref().map_or(0, DeviceBuffer::len) >> 20,
             spec_steps,
             mtp_kv_layers,
             "budgeted Qwen4 live KV cache blocks (All-Fixed-First Size-KV-Last + DCP + Host KV)"
@@ -405,6 +426,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         kv_arena,
         tiered_kv,
         mtp_tier_config,
+        encoder_scratch,
         gdn_pool,
         k_idx_caches,
         qsa_raw_k_rings,

@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::vision as ops_vision;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_vision::{
     MAX_VIT_SUBBATCH_MERGED_TOKENS, MediaStepItem, RgbImage, VisionTower, VisionTowerConfig,
     VisionWorkspace, fnv1a_64_image, smart_resize_grid,
@@ -26,6 +26,10 @@ pub use vision_bridge_cache::{
     DEFAULT_VISION_CACHE_MAX_BYTES, DEFAULT_VISION_CACHE_MAX_ENTRIES, VisionCacheKey,
     VisionEmbedCache,
 };
+
+/// GPU memory that recorded graphs leave free when the encoder's scratch is lent: for the embeddings,
+/// and for a batch larger than the region, which no request gets past the server's limits today.
+const KEPT_BESIDE_LENT_BYTES: usize = 256 << 20;
 
 /// Optional external cache hook for projected image embeddings (device-resident override seam).
 pub trait VisionEmbedCacheHook: Send {
@@ -168,11 +172,44 @@ impl VisionBridge {
         self.tower.is_some() || self.inkling2.is_some()
     }
 
+    /// Encoder scratch that is taken already. In lent memory that is all a batch needs, but for what
+    /// `KEPT_BESIDE_LENT_BYTES` is there for.
     #[inline]
     pub fn workspace_retained_bytes(&self) -> usize {
-        self.workspace
-            .as_ref()
-            .map_or(0, VisionWorkspace::retained_bytes)
+        match &self.workspace {
+            Some(ws) if ws.is_lent() => {
+                onecat_plan::VISION_WORKSPACE_HEADROOM_BYTES - KEPT_BESIDE_LENT_BYTES
+                    + ws.retained_bytes()
+            }
+            Some(ws) => ws.retained_bytes(),
+            None => 0,
+        }
+    }
+
+    /// What `encode_in` needs, 0 without an encoder that can.
+    pub fn scratch_bytes(&self) -> usize {
+        self.tower.as_ref().map_or(0, VisionTower::region_bytes)
+    }
+
+    /// Encodes in `region` from now on. Before every step with new pictures (`encodes`) its owner has
+    /// to stop using it.
+    pub fn encode_in(&mut self, sess: &Session, region: DeviceBuffer) -> Result<()> {
+        self.workspace = Some(VisionWorkspace::in_region(sess, region)?);
+        Ok(())
+    }
+
+    /// Whether the encoder has to run for these pictures.
+    pub fn encodes(&self, is_pure_decode: bool, inputs: &[VisionStepInput]) -> bool {
+        let Some(vt) = self.tower.as_ref().filter(|_| !is_pure_decode) else {
+            return false;
+        };
+        let hidden = self.expected_text_hidden as usize;
+        inputs.iter().any(|vi| {
+            // As `prepare_prefill_with_cache` decides it: embeddings of another length are no hit.
+            let elems = vi.step_token_positions.len().saturating_mul(hidden);
+            let cached = |vi| self.embed_cache.peek(resolve_cache_key(vi, vt.config()));
+            vi.precomputed_embeds_fp16.is_none() && cached(vi).is_none_or(|c| c.len() != elems)
+        })
     }
 
     #[inline]
@@ -240,7 +277,7 @@ impl VisionBridge {
                 && ws.retained_bytes() > IDLE_VISION_BYTES
             {
                 ops_mem::stream_sync(stream)?;
-                *ws = VisionWorkspace::empty(sess)?;
+                ws.release(sess)?;
             }
             return Ok(0);
         }

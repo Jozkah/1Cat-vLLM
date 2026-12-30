@@ -56,6 +56,9 @@ pub(super) fn resolve_live_subbatch_limit(
     ws: &VisionWorkspace,
     max_merged_cap: usize,
 ) -> usize {
+    if ws.is_lent() {
+        return max_merged_cap.max(1);
+    }
     let Ok(free) = onecat_ops::device_free_vram(sess.device_id()) else {
         return max_merged_cap.max(1);
     };

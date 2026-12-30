@@ -69,6 +69,13 @@ OnecatStatus onecat_vram_release_pages(void* ptr, size_t nbytes,
 OnecatStatus onecat_vram_share_pages(void* const* bases, int32_t world,
                                      int32_t rank, size_t offset, size_t nbytes,
                                      size_t* out_released);
+// One address range over memory that has addresses already: part i is [ptrs[i], ptrs[i] + nbytes[i]) of paged memory
+// on this GPU and consists of whole pieces. The parts follow each other in the new range. It is freed with
+// onecat_vram_free, the memory with the last range that maps it. What a kernel writes through one address is there
+// under the other for kernels that begin after it has ended. ONECAT_ERR_UNSUPPORTED when a part is not paged memory.
+OnecatStatus onecat_vram_alias_pages(OnecatSession sess, void* const* ptrs,
+                                     const size_t* nbytes, int32_t count,
+                                     void** out_ptr);
 
 OnecatStatus onecat_memcpy_h2d_async(void* dst_dev, const void* src_host,
                                      size_t nbytes, OnecatStream stream);

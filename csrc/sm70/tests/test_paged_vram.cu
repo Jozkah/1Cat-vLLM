@@ -160,6 +160,41 @@ int main() {
     CHECK(wrong_words(sess[r], r, base[r], 56 * kPage, kBytes, seed) == 0, "GPU %d: content after the gap", r);
   }
 
+  // The tails of two ranges as one range: written there, read through both, and the memory outlives its first range.
+  {
+    const size_t cut = 4 * kPage, tail = 6 * kPage;
+    void* part[2] = {nullptr, nullptr};
+    for (void*& p : part) OK(onecat_vram_alloc_paged(sess[0], cut + tail, &cut, 1, &p));
+    void* const at[2] = {static_cast<char*>(part[0]) + cut, static_cast<char*>(part[1]) + cut};
+    const size_t len[2] = {tail, tail};
+    void* both = nullptr;
+    const size_t f0 = free_vram(0);
+    OK(onecat_vram_alias_pages(sess[0], at, len, 2, &both));
+    CHECK(free_vram(0) + kPage >= f0, "a second address took %zu bytes", f0 - free_vram(0));
+    cudaSetDevice(0);
+    cudaStream_t stream = onecat::detail::unwrap_stream(onecat_session_compute_stream(sess[0]));
+    cudaMemsetAsync(part[0], 0x11, cut, stream);
+    fill<<<64, 256, 0, stream>>>(static_cast<uint32_t*>(both), 2 * tail / 4, seed);
+    cudaStreamSynchronize(stream);
+    CHECK(wrong_words(sess[0], 0, both, 0, 2 * tail, seed) == 0, "the second address range");
+    std::vector<uint32_t> head(cut / 4), one(tail / 4), other(tail / 4), all(2 * tail / 4);
+    cudaMemcpy(head.data(), part[0], cut, cudaMemcpyDeviceToHost);
+    cudaMemcpy(one.data(), at[0], tail, cudaMemcpyDeviceToHost);
+    cudaMemcpy(other.data(), at[1], tail, cudaMemcpyDeviceToHost);
+    cudaMemcpy(all.data(), both, 2 * tail, cudaMemcpyDeviceToHost);
+    CHECK(std::equal(one.begin(), one.end(), all.begin()), "the first tail");
+    CHECK(std::equal(other.begin(), other.end(), all.begin() + one.size()), "the second tail");
+    CHECK(std::all_of(head.begin(), head.end(), [](uint32_t w) { return w == 0x11111111u; }), "in front of the tail");
+    onecat_vram_free(sess[0], part[0]);
+    CHECK(wrong_words(sess[0], 0, both, 0, 2 * tail, seed) == 0, "the memory went with its first range");
+    void* none = nullptr;
+    const size_t half = kPage / 2;
+    CHECK(onecat_vram_alias_pages(sess[0], &at[1], &half, 1, &none) == ONECAT_ERR_INVALID_ARG && none == nullptr,
+          "half a piece was accepted");
+    onecat_vram_free(sess[0], both);
+    onecat_vram_free(sess[0], part[1]);
+  }
+
   // Other memory is left alone.
   void* plain = nullptr;
   size_t got = 1;

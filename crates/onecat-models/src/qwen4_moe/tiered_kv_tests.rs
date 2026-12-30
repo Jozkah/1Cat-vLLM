@@ -1,52 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-use onecat_plan::HostKvTierMode;
-
 use super::*;
-
-#[test]
-fn the_draft_layers_kv_shrinks_only_behind_a_host_backed_pool() {
-    use KvCodecKind::{Fp16, Int8PerTokenHead};
-    assert_eq!(mtp_kv_codec(Fp16, 2, true), Int8PerTokenHead);
-    assert_eq!(mtp_kv_codec(Fp16, 2, false), Fp16);
-    assert_eq!(mtp_kv_codec(Fp16, 1, true), Fp16);
-    assert_eq!(mtp_kv_codec(Int8PerTokenHead, 2, true), Int8PerTokenHead);
-}
-
-/// Qwen 3.8 Flash-Next on four V100-32GB with 120 GB of host RAM: the GPUs bound the pool.
-#[test]
-fn the_smaller_draft_kv_enlarges_a_pool_that_the_gpus_bound() {
-    let host_kv = HostKvPlan {
-        mode: HostKvTierMode::UnifiedActiveSparse,
-        active_host_bytes_per_rank: 24_159_191_040,
-        total_virtual_blocks: 245_760,
-        ..HostKvPlan::default()
-    };
-    let blocks = |draft: KvCodecKind| {
-        let page = compact_kv_page_bytes(16, 1, 256, draft);
-        compute_qwen4_tiered_kv_geometry(
-            &host_kv,
-            3_331 << 20,
-            30_000,
-            12,
-            16,
-            compact_kv_page_bytes(16, 1, 256, KvCodecKind::Fp16),
-            2,
-            4 * 128 * 2,
-            1,
-            page / 2,
-            None,
-        )
-        .unwrap()
-        .0
-    };
-    let (fp16, int8) = (
-        blocks(KvCodecKind::Fp16),
-        blocks(KvCodecKind::Int8PerTokenHead),
-    );
-    assert!(int8 * 100 > fp16 * 122, "{fp16} to {int8} blocks");
-}
 
 // Qwen 3.8 Flash-Next: 6,968 hot slots, 81 of them for the pass's own writes, 129 pages a query.
 const AVAIL: usize = 6_887;

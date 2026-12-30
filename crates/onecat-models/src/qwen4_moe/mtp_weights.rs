@@ -554,6 +554,7 @@ pub(super) fn init_mtp_state(
         kv_codec,
         plan.dcp_size.max(1),
         plan.dcp_rank(rank),
+        None,
         stream,
     )?;
 

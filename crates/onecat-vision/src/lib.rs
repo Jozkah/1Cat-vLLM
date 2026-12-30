@@ -25,6 +25,7 @@ pub mod preprocess;
 mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
+mod tower_region;
 mod tower_types;
 mod whisper_decoder;
 mod whisper_decoder_load;

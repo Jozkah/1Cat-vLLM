@@ -24,7 +24,7 @@ use onecat_ops::{
 };
 use tracing::info;
 
-use super::PagedKvArena;
+use super::{LentSlots, PagedKvArena};
 use crate::runner_io::StepInput;
 
 #[path = "tiered_kv_lane.rs"]
@@ -66,10 +66,12 @@ pub struct TieredKvConfig {
     pub l1_hot_virtual_blocks: usize,
     pub max_step_tokens: usize,
     pub max_miss_capacity: usize,
+    /// Slots whose memory something else uses now and then (`TieredKvShared::lend`).
+    pub lent: Option<LentSlots>,
 }
 
-struct TieredKvLayerDir {
-    hot_tags: DeviceBuffer,
+pub(super) struct TieredKvLayerDir {
+    pub(super) hot_tags: DeviceBuffer,
     hot_owners: DeviceBuffer,
     hot_pin_epoch: DeviceBuffer,
     hot_write_epoch: DeviceBuffer,
@@ -80,9 +82,11 @@ struct TieredKvLayerDir {
     counters: DeviceBuffer,
 }
 
-struct TieredKvHostState {
+pub(super) struct TieredKvHostState {
     h_generations: Vec<u64>,
     lane_boundary_host: i32,
+    /// The lent slots are in use elsewhere.
+    pub(super) lent_out: bool,
     host_seeded: bool,
 }
 
@@ -94,7 +98,7 @@ pub struct TieredKvShared {
     total_virtual_blocks: usize,
     l1_hot_virtual_blocks: usize,
     virtual_dummy_block: i32,
-    hot_capacity: usize,
+    pub(super) hot_capacity: usize,
     identity_pages: usize,
     prefill_block_limit: AtomicUsize,
     phys_hot_dummy: i32,
@@ -107,7 +111,7 @@ pub struct TieredKvShared {
     dcp_size: usize,
     dcp_rank: usize,
     host_layers: Vec<PinnedBuf<u8>>,
-    dir_layers: Vec<TieredKvLayerDir>,
+    pub(super) dir_layers: Vec<TieredKvLayerDir>,
     d_generations: DeviceBuffer,
     d_lane_boundary: DeviceBuffer,
     d_invalidate_ids: DeviceBuffer,
@@ -120,7 +124,8 @@ pub struct TieredKvShared {
     d_layer_vs_ptrs: Option<DeviceBuffer>,
     overflow_active: AtomicBool,
     lane_boundary_atomic: AtomicI32,
-    state: Mutex<TieredKvHostState>,
+    pub(super) lent: Option<LentSlots>,
+    pub(super) state: Mutex<TieredKvHostState>,
 }
 
 /// See `TieredKvShared::most_pages_of_a_rank`. Block `b` lies on DCP rank `b % dcp`.
@@ -318,14 +323,21 @@ impl TieredKvShared {
             });
         }
 
+        // Until the pool spills, a block lies in the slot of its number and has no copy in host
+        // memory, so none may lie in a lent slot.
+        let l1_hot_virtual_blocks = cfg
+            .lent
+            .map_or(usize::MAX, |l| l.first * dcp_size)
+            .min(cfg.l1_hot_virtual_blocks)
+            .min(kv_arena.usable_blocks);
         let this = Self {
             num_layers,
             total_virtual_blocks: cfg.total_virtual_blocks,
-            l1_hot_virtual_blocks: cfg.l1_hot_virtual_blocks.min(kv_arena.usable_blocks),
+            l1_hot_virtual_blocks,
             virtual_dummy_block,
             hot_capacity,
             identity_pages,
-            prefill_block_limit: AtomicUsize::new(cfg.l1_hot_virtual_blocks),
+            prefill_block_limit: AtomicUsize::new(l1_hot_virtual_blocks),
             phys_hot_dummy,
             host_pages,
             miss_capacity,
@@ -347,9 +359,11 @@ impl TieredKvShared {
             d_layer_vs_ptrs,
             overflow_active: AtomicBool::new(false),
             lane_boundary_atomic: AtomicI32::new(lane_boundary_host),
+            lent: cfg.lent,
             state: Mutex::new(TieredKvHostState {
                 h_generations,
                 lane_boundary_host,
+                lent_out: false,
                 host_seeded: false,
             }),
         };
@@ -452,6 +466,15 @@ impl TieredKvShared {
         } else {
             self.hot_capacity as i32
         };
+        self.set_boundary(&mut st, target, stream)
+    }
+
+    pub(super) fn set_boundary(
+        &self,
+        st: &mut TieredKvHostState,
+        target: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         if target != st.lane_boundary_host {
             st.lane_boundary_host = target;
             self.lane_boundary_atomic.store(target, Ordering::Release);

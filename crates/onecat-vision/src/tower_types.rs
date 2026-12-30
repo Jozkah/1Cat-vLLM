@@ -303,6 +303,8 @@ pub struct VisionWorkspace {
     pub(crate) d_proj_mid: DeviceBuffer,
     pub(crate) d_vision_embeds: DeviceBuffer,
     pub(crate) d_vision_positions: DeviceBuffer,
+    /// Where the buffers of a batch lie when the memory is lent (`tower_region`).
+    pub(crate) region: Option<DeviceBuffer>,
 }
 
 impl VisionWorkspace {
@@ -329,6 +331,7 @@ impl VisionWorkspace {
             d_proj_mid: sess.alloc_buffer(0)?,
             d_vision_embeds: sess.alloc_buffer(0)?,
             d_vision_positions: sess.alloc_buffer(0)?,
+            region: None,
         })
     }
 
@@ -368,7 +371,7 @@ impl VisionWorkspace {
             &self.d_proj_mid,
         ]
         .iter()
-        .map(|buf| buf.len())
+        .map(|buf| buf.owned_len())
         .sum()
     }
 

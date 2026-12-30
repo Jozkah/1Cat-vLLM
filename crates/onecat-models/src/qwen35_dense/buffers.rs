@@ -54,7 +54,7 @@ pub(super) fn init_mtp_runner_state(
         let scale_bytes =
             kv_arena.phys_total_blocks * tok_heads_per_block * std::mem::size_of::<f32>();
         (
-            KvLayerStorage::alloc(sess, data_bytes, scale_bytes, stream)?,
+            KvLayerStorage::alloc(sess, data_bytes, scale_bytes, &[], stream)?,
             OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
         )
     } else {

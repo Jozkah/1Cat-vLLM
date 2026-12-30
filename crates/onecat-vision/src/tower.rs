@@ -24,6 +24,7 @@ use crate::preprocess::{
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
 };
 
+use crate::tower_region::{Batch, region_bytes};
 pub use crate::tower_types::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTowerConfig,
     VisionTowerWeights, VisionWorkspace,
@@ -130,6 +131,12 @@ impl VisionTower {
         &self.config
     }
 
+    /// Scratch of the largest sub-batch, for `VisionWorkspace::in_region`.
+    #[inline]
+    pub fn region_bytes(&self) -> usize {
+        region_bytes(&self.config, self.is_gated_mlp())
+    }
+
     #[inline]
     pub fn has_pos_embed(&self) -> bool {
         self.weights.pos_embed.is_some()
@@ -197,21 +204,7 @@ impl VisionTower {
                 self.config.patch_dim()
             );
         }
-        ws.ensure_capacity_on_stream(
-            sess,
-            &self.config,
-            batch.total_patches,
-            batch.num_images,
-            stream,
-        )?;
-        if self.is_gated_mlp() {
-            ws.ensure_gated_mlp_capacity_on_stream(
-                sess,
-                &self.config,
-                batch.total_patches,
-                stream,
-            )?;
-        }
+        self.ensure_batch_capacity(sess, ws, batch.total_patches, batch.num_images, stream)?;
 
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.
         ops_mem::memcpy_h2d_slice_async(
@@ -531,6 +524,37 @@ impl VisionTower {
             stream,
         )?;
         Ok(ws.vision_embeds_ptr())
+    }
+
+    /// Grows `ws` to hold a batch, so that `encode_prepared` allocates nothing for it.
+    fn ensure_batch_capacity(
+        &self,
+        sess: &Session,
+        ws: &mut VisionWorkspace,
+        patches: usize,
+        images: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let batch = Batch {
+            patches,
+            images,
+            gated_mlp: self.is_gated_mlp(),
+        };
+        if ws.lay_out(sess, &self.config, batch, stream)? {
+            let m2 = (self.config.merge_size * self.config.merge_size).max(1);
+            let text_hidden = self.config.text_hidden_size;
+            return ws.ensure_vision_embeds_capacity_on_stream(
+                sess,
+                patches.div_ceil(m2),
+                text_hidden,
+                stream,
+            );
+        }
+        ws.ensure_capacity_on_stream(sess, &self.config, patches, images, stream)?;
+        if self.is_gated_mlp() {
+            ws.ensure_gated_mlp_capacity_on_stream(sess, &self.config, patches, stream)?;
+        }
+        Ok(())
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.

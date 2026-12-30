@@ -6551,6 +6551,13 @@ crate::onecat_ffi_dispatch! {
         nbytes: usize,
         out_released: *mut usize,
     ) -> OnecatStatus;
+    pub fn onecat_vram_alias_pages(
+        sess: OnecatSession,
+        ptrs: *const *mut c_void,
+        nbytes: *const usize,
+        count: i32,
+        out_ptr: *mut *mut c_void,
+    ) -> OnecatStatus;
     pub fn onecat_memcpy_h2d_async(
         dst_dev: *mut c_void,
         src_host: *const c_void,

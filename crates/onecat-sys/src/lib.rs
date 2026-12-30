@@ -340,6 +340,42 @@ impl Session {
                 sess_raw: self.raw(),
                 ptr,
                 nbytes,
+                owned: true,
+            })),
+            Err(OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A second address range over whole pieces of paged buffers on this GPU, `(buffer, offset, len)`
+    /// one behind the other; `None` when one of them is not paged. The memory lives as long as either
+    /// range. The caller must keep what it writes through one apart from what kernels still read
+    /// through the other.
+    pub fn alias_pages(
+        &self,
+        parts: &[(&DeviceBuffer, usize, usize)],
+    ) -> Result<Option<DeviceBuffer>> {
+        for &(b, offset, len) in parts {
+            assert!(offset + len <= b.nbytes.next_multiple_of(2 << 20));
+        }
+        let ptrs: Vec<*mut c_void> = parts
+            .iter()
+            .map(|&(b, offset, _)| b.ptr.wrapping_byte_add(offset))
+            .collect();
+        let lens: Vec<usize> = parts.iter().map(|p| p.2).collect();
+        let mut ptr: *mut c_void = ptr::null_mut();
+        let count = parts.len() as i32;
+        match check(unsafe {
+            ffi::onecat_vram_alias_pages(self.raw(), ptrs.as_ptr(), lens.as_ptr(), count, &mut ptr)
+        }) {
+            Ok(()) => Ok(Some(DeviceBuffer {
+                sess_raw: self.raw(),
+                ptr,
+                nbytes: lens.iter().sum(),
+                owned: true,
             })),
             Err(OnecatError::Abi {
                 status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
@@ -367,6 +403,8 @@ pub struct DeviceBuffer {
     sess_raw: ffi::OnecatSession,
     ptr: *mut c_void,
     nbytes: usize,
+    /// False for a `view`: the memory belongs to another buffer.
+    owned: bool,
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -411,6 +449,7 @@ impl DeviceBuffer {
                 sess_raw: sess.raw(),
                 ptr: ptr::null_mut(),
                 nbytes: 0,
+                owned: true,
             });
         }
         let mut ptr: *mut c_void = ptr::null_mut();
@@ -435,6 +474,7 @@ impl DeviceBuffer {
             sess_raw: sess.raw(),
             ptr,
             nbytes,
+            owned: true,
         })
     }
 
@@ -446,6 +486,24 @@ impl DeviceBuffer {
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut c_void {
         self.ptr
+    }
+
+    /// Bytes that dropping this buffer gives back: none for a `view`.
+    #[inline]
+    pub fn owned_len(&self) -> usize {
+        if self.owned { self.nbytes } else { 0 }
+    }
+
+    /// `len` bytes of this buffer from `offset` on, as a buffer that frees nothing. Keep this one at
+    /// least as long.
+    pub fn view(&self, offset: usize, len: usize) -> Self {
+        assert!(offset + len <= self.nbytes);
+        Self {
+            sess_raw: self.sess_raw,
+            ptr: self.ptr.wrapping_byte_add(offset),
+            nbytes: len,
+            owned: false,
+        }
     }
 
     /// Frees the pieces of paged memory wholly inside `[offset, offset + len)`, which nothing may
@@ -555,7 +613,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if !self.ptr.is_null() && self.owned {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
         }

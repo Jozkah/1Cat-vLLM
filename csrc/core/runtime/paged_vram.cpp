@@ -356,4 +356,68 @@ OnecatStatus onecat_vram_share_pages(void* const* bases, int32_t world,
   return ONECAT_OK;
 }
 
+OnecatStatus onecat_vram_alias_pages(OnecatSession sess, void* const* ptrs,
+                                     const size_t* nbytes, int32_t count,
+                                     void** out_ptr) {
+  if (!sess || !ptrs || !nbytes || count <= 0 || !out_ptr) {
+    onecat::detail::set_last_error("onecat_vram_alias_pages: bad argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_ptr = nullptr;
+  const int dev = onecat::detail::unwrap_device(sess);
+  onecat::detail::ScopedDevice sd(dev);
+  ONECAT_CUDA_CHECK(sd.err);
+  std::lock_guard<std::mutex> lock(g_mu);
+  PagedRange range;
+  range.device = dev;
+  std::vector<std::shared_ptr<Phys>> memory;
+  for (int32_t i = 0; i < count; ++i) {
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(ptrs[i]);
+    const auto it = find_range(lo);
+    if (it == g_ranges.end()) {
+      onecat::detail::set_last_error("onecat_vram_alias_pages: part %d is not paged memory", static_cast<int>(i));
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    const auto& [base, from] = *it;
+    const auto [first, last] = pieces_inside(from, lo - base, lo - base + nbytes[i]);
+    size_t covered = 0;
+    for (size_t k = first; k < last; ++k) {
+      if (!from.pieces[k].phys) {
+        break;
+      }
+      Piece p;
+      p.begin = range.bytes;
+      p.bytes = from.pieces[k].bytes;
+      range.pieces.push_back(std::move(p));
+      memory.push_back(from.pieces[k].phys);
+      range.bytes += from.pieces[k].bytes;
+      covered += from.pieces[k].bytes;
+    }
+    if (from.device != dev || covered != nbytes[i] || covered == 0) {
+      onecat::detail::set_last_error("onecat_vram_alias_pages: part %d is %zu bytes on GPU %d, %zu of them in whole pieces",
+                                     static_cast<int>(i), nbytes[i], from.device, covered);
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    range.access = from.access;
+  }
+  CUdeviceptr base = 0;
+  OnecatStatus st = check_cu(api().reserve(&base, range.bytes, 0, 0, 0), "cuMemAddressReserve");
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  for (size_t k = 0; k < range.pieces.size() && st == ONECAT_OK; ++k) {
+    st = map_piece(range.pieces[k], base, std::move(memory[k]));
+  }
+  if (st == ONECAT_OK) {
+    st = allow_access(range, base, range.bytes);
+  }
+  if (st != ONECAT_OK) {
+    destroy(base, range);
+    return st;
+  }
+  g_ranges.emplace(base, std::move(range));
+  *out_ptr = reinterpret_cast<void*>(base);
+  return ONECAT_OK;
+}
+
 }  // extern "C"

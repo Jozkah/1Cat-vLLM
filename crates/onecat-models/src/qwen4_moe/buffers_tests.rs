@@ -521,7 +521,7 @@ fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
 
 #[test]
 fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
-    use super::super::tiered_kv::{TieredDraft, compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
+    use super::super::kv_pool::{TieredDraft, compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
     use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
     use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
 
@@ -575,7 +575,7 @@ fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
 
 #[test]
 fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
-    use super::super::{mtp_weights::tier_min_hot_pages, tiered_kv::select_draft_layout};
+    use super::super::{kv_pool::select_draft_layout, mtp_weights::tier_min_hot_pages};
 
     let required = |layers, indexed| tier_min_hot_pages(layers, indexed, 4096, 16, 4, 4, 129);
     let min_hot = required(1, true);
@@ -610,7 +610,7 @@ fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
 /// the target has on the GPU. It gets them, for a small part of what as many of the target's cost.
 #[test]
 fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
-    use super::super::tiered_kv::{TieredDraft, compute_qwen4_tiered_kv_geometry};
+    use super::super::kv_pool::{TieredDraft, compute_qwen4_tiered_kv_geometry};
     use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
 
     let page = |codec| compact_kv_page_bytes(16, 1, 256, codec);
