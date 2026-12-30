@@ -15,7 +15,7 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatGemmFp16StridedBatchedDesc,
     OnecatStream, Session, stream_sync,
 };
-use onecat_weights::lora::{PeftLoraTarget as Target, load_peft_lora_dir};
+use onecat_weights::lora::{PeftLoraTarget as Target, load_peft_lora_dir_for_kv_heads};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
@@ -35,6 +35,10 @@ pub(crate) struct Geometry {
     pub max_tokens: usize,
     /// None for recurrent layers, otherwise whether Q includes an interleaved gate.
     pub attention: Vec<Option<bool>>,
+    /// The model's KV heads when it has fewer of them than ranks.
+    pub kv_heads: Option<usize>,
+    /// Whether the attention's gate is a matrix of its own.
+    pub attn_gate: bool,
 }
 
 /// The matrices of a layer that read the same rows.
@@ -49,7 +53,7 @@ enum Site {
 impl Site {
     fn of(target: Target) -> Self {
         match target {
-            Target::QProj | Target::KProj | Target::VProj => Self::Attention,
+            Target::QProj | Target::KProj | Target::VProj | Target::AttnGateProj => Self::Attention,
             Target::OProj => Self::Output,
             Target::GateProj | Target::UpProj => Self::Mlp,
             Target::DownProj => Self::Down,
@@ -265,7 +269,7 @@ impl LoraPool {
         let slot_id = (0..CAPACITY as i32)
             .find(|id| !self.adapters.contains_key(id))
             .ok_or_else(|| anyhow::anyhow!("LoRA capacity exhausted"))?;
-        let loaded = load_peft_lora_dir(path, tp.0, tp.1)?;
+        let loaded = load_peft_lora_dir_for_kv_heads(path, tp.0, tp.1, dims.kv_heads)?;
         let r = loaded.config.rank;
         let info = LoraAdapterSummary {
             name: name.into(),
@@ -289,6 +293,8 @@ impl LoraPool {
                 _ if attention.is_none() => bail!("layer {layer} has no full attention"),
                 Target::QProj => (dims.hidden, if gated_q { 2 * dims.q } else { dims.q }),
                 Target::KProj | Target::VProj => (dims.hidden, dims.kv),
+                Target::AttnGateProj if dims.attn_gate => (dims.hidden, dims.q),
+                Target::AttnGateProj => bail!("layer {layer} has no attention gate of its own"),
                 Target::OProj => (dims.q, dims.hidden),
             };
             ensure!(
