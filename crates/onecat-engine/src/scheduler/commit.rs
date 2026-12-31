@@ -238,6 +238,7 @@ impl ContinuousScheduler {
                 .collect();
             (samp, sds)
         };
+        let lora_adapter_ids = self.round_adapter_ids(rows);
         Some(ScheduledMtpRound {
             round: MtpRoundInput {
                 num_seqs: num_seqs as i32,
@@ -254,6 +255,7 @@ impl ContinuousScheduler {
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
                 draft_sampling: Vec::new(),
+                lora_adapter_ids,
             },
             seq_ids,
             old_gdn_slots,

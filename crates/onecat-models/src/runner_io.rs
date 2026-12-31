@@ -139,6 +139,8 @@ pub struct MtpRoundInput {
     /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
     /// Empty for pure-greedy rounds (zero overhead).
     pub draft_sampling: Vec<DraftSamplingSpec>,
+    /// The adapter slot of every sequence, -1 without one. Empty: no request has an adapter.
+    pub lora_adapter_ids: Vec<i32>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.

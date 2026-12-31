@@ -923,8 +923,23 @@ impl ContinuousScheduler {
         }
     }
 
-    pub(super) fn supports_spec_request(req: &GenerateRequest) -> bool {
-        req.lora_adapter.is_none() && req.sampling.top_logprobs <= crate::request::MAX_TOP_LOGPROBS
+    /// The adapter slots of a round's sequences, empty if none has an adapter.
+    pub(super) fn round_adapter_ids(&self, rows: &[usize]) -> Vec<i32> {
+        let slot = |&row: &usize| {
+            let adapter = self.running[row].req.lora_adapter.as_ref();
+            adapter.map_or(-1, |a| a.slot_id())
+        };
+        let ids: Vec<i32> = rows.iter().map(slot).collect();
+        if ids.iter().any(|&id| id >= 0) {
+            ids
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn supports_spec_request(&self, req: &GenerateRequest) -> bool {
+        (req.lora_adapter.is_none() || self.drafts_with_adapters)
+            && req.sampling.top_logprobs <= crate::request::MAX_TOP_LOGPROBS
     }
 
     fn can_draft(&self, seq: &ActiveSequence) -> bool {
@@ -932,7 +947,7 @@ impl ContinuousScheduler {
             || !seq.mtp_ready
             || seq.mtp_slot < 0
             || seq.mtp_slot as usize >= self.mtp_max_batch
-            || !Self::supports_spec_request(&seq.req)
+            || !self.supports_spec_request(&seq.req)
         {
             return false;
         }
