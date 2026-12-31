@@ -539,7 +539,9 @@ pub async fn responses_handler(
             ..Default::default()
         },
     );
-    sampling.reasoning_stop_guard = state.parser_family.stop_guard_if(parse_reasoning);
+    sampling.reasoning_stop_guard = state
+        .parser_family
+        .guard(parse_reasoning, implicit_thinking);
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

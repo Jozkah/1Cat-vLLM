@@ -182,7 +182,8 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
-    sampling.reasoning_stop_guard = state.parser_family.stop_guard_if(parse_reasoning);
+    let parser_family = state.parser_family;
+    sampling.reasoning_stop_guard = parser_family.guard(parse_reasoning, implicit_thinking);
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
@@ -230,7 +231,6 @@ pub async fn chat_completions_handler(
         .stream_options
         .as_ref()
         .is_some_and(|o| o.continuous_usage_stats);
-    let parser_family = state.parser_family;
     let tool_schemas = parse_tools
         .then(|| ToolParamSchemaIndex::from_raw_tools(tools_slice))
         .flatten();

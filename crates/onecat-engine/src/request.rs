@@ -87,6 +87,10 @@ pub trait TokenMaskProvider: Send + Sync {
 pub struct ReasoningStopGuard {
     pub start: &'static str,
     pub ends: &'static [&'static str],
+    /// The rendered prompt already opened the reasoning, so the text starts inside it.
+    pub opened: bool,
+    /// `start` opens reasoning anywhere in the text; otherwise only as the first thing said.
+    pub reopens: bool,
 }
 
 #[derive(Debug, Clone)]

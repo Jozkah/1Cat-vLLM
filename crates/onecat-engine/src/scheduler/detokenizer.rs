@@ -38,6 +38,7 @@ pub(crate) struct SeqDetokState {
     pub(super) stop_strings: Vec<String>,
     pub(super) reasoning_stop_guard: Option<ReasoningStopGuard>,
     pub(super) in_reasoning: bool,
+    pub(super) reasoning_ruled_out: bool,
     pub(super) stop_content_start: usize,
     pub(super) guard_scan_start: usize,
     pub(super) tx: mpsc::UnboundedSender<TokenOutput>,
@@ -75,6 +76,7 @@ impl SeqDetokState {
             stop_strings,
             reasoning_stop_guard: None,
             in_reasoning: false,
+            reasoning_ruled_out: false,
             stop_content_start: 0,
             guard_scan_start: 0,
             tx,
@@ -94,6 +96,7 @@ impl SeqDetokState {
 
     pub(super) fn with_reasoning_stop_guard(mut self, guard: Option<ReasoningStopGuard>) -> Self {
         self.reasoning_stop_guard = guard;
+        self.in_reasoning = guard.is_some_and(|g| g.opened);
         self
     }
 
@@ -128,7 +131,23 @@ impl SeqDetokState {
                     scan_from += pos + len;
                     tail = &tail[pos + len..];
                 } else {
-                    let Some(pos) = tail.find(guard.start) else {
+                    let found = if guard.reopens {
+                        tail.find(guard.start)
+                    } else if self.stop_content_start > 0 || self.reasoning_ruled_out {
+                        None
+                    } else {
+                        let said = self.decoded_text.trim_start();
+                        if said.len() < guard.start.len() && guard.start.starts_with(said) {
+                            return self.decoded_text.len();
+                        }
+                        self.reasoning_ruled_out = !said.starts_with(guard.start);
+                        (!self.reasoning_ruled_out).then(|| {
+                            scan_from = self.decoded_text.len() - said.len();
+                            tail = said;
+                            0
+                        })
+                    };
+                    let Some(pos) = found else {
                         break;
                     };
                     self.in_reasoning = true;

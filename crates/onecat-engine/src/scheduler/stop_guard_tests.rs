@@ -71,6 +71,8 @@ const MUSE_STREAM: &[i32] = &[20, 0, 1, 21, 3, 22, 20, 0, 2, 21, 4, 5];
 const MUSE_STOP_GUARD: Option<ReasoningStopGuard> = Some(ReasoningStopGuard {
     start: "to=self<|message|>",
     ends: &["<|eom|>", "<|eot|>"],
+    opened: false,
+    reopens: true,
 });
 
 #[test]
@@ -142,4 +144,102 @@ fn stop_string_without_reasoning_channel_still_works() {
     assert!(stopped);
     assert_eq!(streamed, "plain ");
     assert_eq!(decoded, "plain ");
+}
+
+const TAG_PIECES: &[&str] = &[
+    "<think>",
+    "</think>",
+    "Let me see. ",
+    "Say",
+    " <think> ",
+    "it. ",
+    "More",
+    "<tool_call>",
+    "<th",
+    "ink>",
+    "\n",
+];
+
+/// What a client gets of `ids` under stop `.`, and whether the stop ended it.
+fn think_tag_run(opened: bool, ids: &[i32]) -> (String, bool) {
+    let vocab: Vec<String> = TAG_PIECES
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{p:?}: {i}"))
+        .collect();
+    let json = format!(
+        r#"{{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+            "decoder": {{"type": "Fuse"}},
+            "model": {{"type": "WordLevel", "vocab": {{{}}}, "unk_token": "More"}}}}"#,
+        vocab.join(", ")
+    );
+    let tok = Tokenizer::from_bytes(json.as_bytes()).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut detok = SeqDetokState::new(4, 0, vec![".".to_string()], tx).with_reasoning_stop_guard(
+        Some(ReasoningStopGuard {
+            start: "<think>",
+            ends: &["</think>", "<tool_call>"],
+            opened,
+            reopens: false,
+        }),
+    );
+    let mut streamed = String::new();
+    for (idx, &token_id) in ids.iter().enumerate() {
+        let item = DeferredToken {
+            seq_id: 1,
+            token_id,
+            is_eos: false,
+            finish_reason: None,
+            completion_tokens: idx + 1,
+            logprob_info: None,
+        };
+        let stopped = emit_deferred_token(&mut detok, &item, &tok);
+        streamed.push_str(&rx.try_recv().unwrap().text_delta);
+        if stopped {
+            return (streamed, true);
+        }
+    }
+    (streamed, false)
+}
+
+#[test]
+fn a_prompt_that_opened_the_thinking_keeps_stops_for_the_answer() {
+    let (text, stopped) = think_tag_run(true, &[2, 2, 1, 3, 5, 6]);
+    assert!(stopped);
+    assert_eq!(text, "Let me see. Let me see. </think>Sayit");
+}
+
+#[test]
+fn thinking_the_model_opens_itself_keeps_stops_for_the_answer() {
+    for start in [&[0][..], &[10, 0], &[8, 9]] {
+        let ids = [start, &[2, 1, 5, 6]].concat();
+        let (text, stopped) = think_tag_run(false, &ids);
+        assert!(stopped, "{text:?}");
+        assert!(text.ends_with("<think>Let me see. </think>it"), "{text:?}");
+    }
+}
+
+#[test]
+fn an_answer_that_quotes_the_tag_is_still_an_answer() {
+    assert_eq!(
+        think_tag_run(true, &[2, 1, 3, 4, 5, 6]),
+        ("Let me see. </think>Say <think> it".to_string(), true)
+    );
+    assert_eq!(
+        think_tag_run(false, &[3, 4, 5, 6]),
+        ("Say <think> it".to_string(), true)
+    );
+    assert_eq!(
+        think_tag_run(false, &[2, 6]),
+        ("Let me see".to_string(), true)
+    );
+}
+
+#[test]
+fn a_tool_call_closes_the_thinking_the_prompt_opened() {
+    assert_eq!(
+        think_tag_run(true, &[2, 7, 5]),
+        ("Let me see. <tool_call>it".to_string(), true)
+    );
 }
